@@ -15,6 +15,9 @@ pub struct Track {
     pub duration: Duration,
     pub track_number: u32,
     pub year: Option<u32>,
+    pub genre: String,
+    /// Where display metadata came from ("文件标签" or "插件 <id>").
+    pub metadata_source: String,
     /// Cached cover image on disk (decoded from tags or generated).
     pub cover: Option<PathBuf>,
     /// Pre-blurred cover used by the Now Playing background.

@@ -1,5 +1,6 @@
 use gpui_kit::Hsla;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Accent color presets available in Settings. (label, base, hover)
 pub const ACCENTS: &[(&str, u32, u32)] = &[
@@ -11,6 +12,19 @@ pub const ACCENTS: &[(&str, u32, u32)] = &[
 ];
 
 static ACCENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Color overrides from a plugin theme (validated #RRGGBB values).
+#[derive(Clone, Copy, Default)]
+pub struct ThemeOverride {
+    pub accent: Option<u32>,
+    pub accent_hover: Option<u32>,
+    pub bg: Option<u32>,
+    pub surface: Option<u32>,
+    pub text: Option<u32>,
+    pub text_secondary: Option<u32>,
+}
+
+static OVERRIDE: Mutex<Option<ThemeOverride>> = Mutex::new(None);
 static DARK: AtomicBool = AtomicBool::new(true);
 
 /// Groove-inspired palette. Colors are resolved from a global preset + mode so
@@ -40,8 +54,16 @@ impl GrooveTheme {
         (base, hover)
     }
 
+    pub fn set_override(v: Option<ThemeOverride>) {
+        *OVERRIDE.lock().unwrap() = v;
+    }
+    fn over() -> Option<ThemeOverride> {
+        *OVERRIDE.lock().unwrap()
+    }
+
     // ----- backgrounds / surfaces ----------------------------------------
     pub fn bg() -> Hsla {
+        if let Some(c) = Self::over().and_then(|o| o.bg) { return rgb(c); }
         if Self::is_dark() { rgb(0x101010) } else { rgb(0xf4f4f6) }
     }
     pub fn bg_deep() -> Hsla {
@@ -54,6 +76,7 @@ impl GrooveTheme {
         if Self::is_dark() { rgb(0x1c1c1c) } else { rgb(0xffffff) }
     }
     pub fn surface() -> Hsla {
+        if let Some(c) = Self::over().and_then(|o| o.surface) { return rgb(c); }
         if Self::is_dark() { rgb(0x252525) } else { rgb(0xe4e4e8) }
     }
     pub fn surface_hover() -> Hsla {
@@ -62,10 +85,11 @@ impl GrooveTheme {
 
     // ----- accent ---------------------------------------------------------
     pub fn accent() -> Hsla {
-        rgb(Self::accent_hex().0)
+        rgb(Self::over().and_then(|o| o.accent).unwrap_or(Self::accent_hex().0))
     }
     pub fn accent_hover() -> Hsla {
-        rgb(Self::accent_hex().1)
+        rgb(Self::over().and_then(|o| o.accent_hover)
+            .unwrap_or_else(|| Self::over().and_then(|o| o.accent).unwrap_or(Self::accent_hex().1)))
     }
     /// Text drawn on top of an accent-colored surface (always light).
     pub fn on_accent() -> Hsla {
@@ -74,9 +98,11 @@ impl GrooveTheme {
 
     // ----- text -----------------------------------------------------------
     pub fn text() -> Hsla {
+        if let Some(c) = Self::over().and_then(|o| o.text) { return rgb(c); }
         if Self::is_dark() { rgb(0xf5f5f5) } else { rgb(0x1a1a1a) }
     }
     pub fn text_secondary() -> Hsla {
+        if let Some(c) = Self::over().and_then(|o| o.text_secondary) { return rgb(c); }
         if Self::is_dark() { rgb(0x9a9a9a) } else { rgb(0x55555a) }
     }
     pub fn text_dim() -> Hsla {

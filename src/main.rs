@@ -279,6 +279,13 @@ struct Groove {
     plugins: Vec<plugin::DiscoveredPlugin>,
     /// Plugin discovery problems, shown in Settings > Debug.
     plugin_errors: Vec<String>,
+    /// EQ presets offered by enabled eq-preset plugins.
+    plugin_eq_presets: Vec<plugin::PluginEqPreset>,
+    /// Track index already scrobbled for the current playback.
+    scrobbled_for: Option<usize>,
+    plugin_themes: Vec<plugin::PluginTheme>,
+    plugin_np_info: Option<(usize, plugin::NowPlayingInfo)>,
+    plugin_badge: Option<String>,
     search_state: Entity<InputState>,
     progress_state: Entity<SliderState>,
     volume_state: Entity<SliderState>,
@@ -470,6 +477,22 @@ impl Groove {
                                 this.advance(true, cx);
                             } else if let Some(a) = &this.audio {
                                 this.position = a.position();
+                                if let Some(id) = this.current {
+                                    if this.scrobbled_for != Some(id) {
+                                        if let Some(track) = this.library.tracks.get(id) {
+                                            if plugin::scrobble_due(
+                                                this.position.as_secs_f64(),
+                                                track.duration.as_secs_f64()) {
+                                                this.scrobbled_for = Some(id);
+                                                plugin::notify_scrobble(
+                                                    &this.plugins,
+                                                    &this.config.plugins.enabled,
+                                                    &plugin::TrackInfo::from(track),
+                                                    this.position.as_secs_f64());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             // Remember where we are, roughly every 5 seconds.
                             this.poll_ticks = this.poll_ticks.wrapping_add(1);
@@ -520,6 +543,36 @@ impl Groove {
             plugin_discovery.plugins.len(),
             plugin_discovery.errors.len()
         ));
+        // Fetch plugin EQ presets in the background (enabled plugins only).
+        {
+            let plugins = plugin_discovery.plugins.clone();
+            let enabled = config.plugins.enabled.clone();
+            if plugins.iter().any(|p| enabled.contains(&p.manifest.id)
+                && (p.manifest.has(plugin::Capability::EqPreset)
+                    || p.manifest.has(plugin::Capability::Theme)
+                    || p.manifest.has(plugin::Capability::Badge))) {
+                cx.spawn(async move |this, cx| {
+                    let (presets, themes, badge) = smol::unblock(move || {
+                        (plugin::request_eq_presets(&plugins, &enabled),
+                         plugin::request_themes(&plugins, &enabled),
+                         plugin::request_badge(&plugins, &enabled, None))
+                    }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.plugin_eq_presets = presets;
+                        this.plugin_themes = themes;
+                        this.plugin_badge = badge;
+                        let selected = this.config.plugin_theme.clone();
+                        if !selected.is_empty() {
+                            if let Some(theme) = this.plugin_themes.iter()
+                                .find(|t| format!("{}:{}", t.plugin_id, t.name) == selected).cloned() {
+                                this.apply_plugin_theme(&theme);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            }
+        }
         Self {
             library, audio,
             current: None, playing: false, position: Duration::ZERO,
@@ -540,6 +593,11 @@ impl Groove {
             last_seek: None, poll_ticks: 0,
             plugins: plugin_discovery.plugins,
             plugin_errors: plugin_discovery.errors,
+            plugin_eq_presets: Vec::new(),
+            scrobbled_for: None,
+            plugin_themes: Vec::new(),
+            plugin_np_info: None,
+            plugin_badge: None,
             search_state, progress_state, volume_state,
             _subscriptions: subscriptions,
         }
@@ -568,6 +626,62 @@ impl Groove {
         self.push_eq();
         self.save_config();
         cx.notify();
+    }
+
+    /// Apply an EQ preset offered by a plugin.
+    fn apply_plugin_eq_preset(&mut self, preset: &plugin::PluginEqPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.equalizer.preset = format!("插件:{}", preset.name);
+        self.config.equalizer.bands = preset.bands;
+        self.config.equalizer.preamp = preset.preamp;
+        self.eq_snapshot.bands = preset.bands;
+        self.eq_snapshot.preamp = preset.preamp;
+        for (i, state) in self.eq_band_states.iter().enumerate() {
+            state.update(cx, |s, cx| s.set_value(preset.bands[i], window, cx));
+        }
+        self.eq_preamp_state.update(cx, |s, cx| s.set_value(preset.preamp, window, cx));
+        self.push_eq();
+        self.save_config();
+        cx.notify();
+    }
+
+    /// Fetch EQ presets from enabled eq-preset plugins in the background.
+    fn refresh_plugin_eq_presets(&self, cx: &mut Context<Self>) {
+        let plugins = self.plugins.clone();
+        let enabled = self.config.plugins.enabled.clone();
+        cx.spawn(async move |this, cx| {
+            let (presets, themes) = smol::unblock(move || {
+                (plugin::request_eq_presets(&plugins, &enabled),
+                 plugin::request_themes(&plugins, &enabled))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugin_eq_presets = presets;
+                this.plugin_themes = themes;
+                // Re-apply the persisted plugin theme if still offered.
+                let selected = this.config.plugin_theme.clone();
+                if !selected.is_empty() {
+                    if let Some(theme) = this.plugin_themes.iter()
+                        .find(|t| format!("{}:{}", t.plugin_id, t.name) == selected).cloned() {
+                        this.apply_plugin_theme(&theme);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn apply_plugin_theme(&mut self, theme: &plugin::PluginTheme) {
+        if let Some(dark) = theme.dark { GrooveTheme::set_dark(dark); }
+        GrooveTheme::set_override(Some(theme::ThemeOverride {
+            accent: theme.accent, accent_hover: theme.accent_hover,
+            bg: theme.bg, surface: theme.surface,
+            text: theme.text, text_secondary: theme.text_secondary,
+        }));
+        self.config.plugin_theme = format!("{}:{}", theme.plugin_id, theme.name);
+    }
+
+    fn clear_plugin_theme(&mut self) {
+        GrooveTheme::set_override(None);
+        self.config.plugin_theme.clear();
     }
 
     /// Toggle the equalizer on/off and push the change live.
@@ -728,8 +842,12 @@ impl Groove {
                 self.loaded = true;
                 self.playing = true;
                 self.notice = None;
+                self.scrobbled_for = None;
                 self.plugin_event("track_changed");
                 self.plugin_lyrics(index, cx);
+                self.plugin_metadata(index, cx);
+                self.plugin_np_info = None;
+                self.plugin_ui_info(index, cx);
             }
             Err(e) => {
                 // A decode failure must not look like "playing" and must
@@ -805,6 +923,81 @@ impl Groove {
             }
         })
         .detach();
+    }
+
+    /// If display metadata is incomplete, ask enabled metadata plugins;
+    /// only empty fields are filled, display-only, never written to file.
+    fn plugin_metadata(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(track) = self.library.tracks.get(index) else { return };
+        let incomplete = track.artist.trim().is_empty() || track.album.trim().is_empty()
+            || track.year.is_none() || track.genre.trim().is_empty();
+        if !incomplete { return; }
+        if !self.plugins.iter().any(|p| self.config.plugins.enabled.contains(&p.manifest.id)
+            && p.manifest.has(plugin::Capability::Metadata)) {
+            return;
+        }
+        let plugins = self.plugins.clone();
+        let enabled = self.config.plugins.enabled.clone();
+        let info = plugin::TrackInfo::from(track);
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || plugin::request_metadata(&plugins, &enabled, &info)).await;
+            if let Some((plugin_id, patch)) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(track) = this.library.tracks.get_mut(index) {
+                        let mut filled = false;
+                        if track.artist.trim().is_empty() {
+                            if let Some(v) = &patch.artist { track.artist = v.clone(); filled = true; }
+                        }
+                        if track.album.trim().is_empty() {
+                            if let Some(v) = &patch.album { track.album = v.clone(); filled = true; }
+                        }
+                        if track.title.trim().is_empty() {
+                            if let Some(v) = &patch.title { track.title = v.clone(); filled = true; }
+                        }
+                        if track.year.is_none() && patch.year.is_some() {
+                            track.year = patch.year; filled = true;
+                        }
+                        if track.genre.trim().is_empty() {
+                            if let Some(v) = &patch.genre { track.genre = v.clone(); filled = true; }
+                        }
+                        if filled {
+                            track.metadata_source = format!("插件 {plugin_id}（补全）");
+                            track.search_text = format!("{} {} {} {}",
+                                track.title, track.artist, track.album_artist, track.album).to_lowercase();
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    /// Fetch now-playing extra info and badge text from UI plugins.
+    fn plugin_ui_info(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(track) = self.library.tracks.get(index) else { return };
+        let want_info = self.config.now_playing.show_plugin_info && self.plugins.iter()
+            .any(|p| self.config.plugins.enabled.contains(&p.manifest.id)
+                && p.manifest.has(plugin::Capability::NowPlayingInfo));
+        let want_badge = self.plugins.iter()
+            .any(|p| self.config.plugins.enabled.contains(&p.manifest.id)
+                && p.manifest.has(plugin::Capability::Badge));
+        if !want_info && !want_badge { return; }
+        let plugins = self.plugins.clone();
+        let enabled = self.config.plugins.enabled.clone();
+        let info = plugin::TrackInfo::from(track);
+        cx.spawn(async move |this, cx| {
+            let (np, badge) = smol::unblock(move || {
+                (if want_info { plugin::request_now_playing_info(&plugins, &enabled, &info) } else { None },
+                 if want_badge { plugin::request_badge(&plugins, &enabled, Some(&info)) } else { None })
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.current == Some(index) {
+                    if let Some(np) = np { this.plugin_np_info = Some((index, np)); }
+                    if badge.is_some() { this.plugin_badge = badge; }
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -1847,9 +2040,14 @@ impl Groove {
                                             .child(badge))
                                     })
                                 }))
-                            .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child(
-                                self.notice.clone().unwrap_or_else(|| track.map(|t| t.display_artist().to_string()).unwrap_or_default()),
-                            )),
+                            .child(div().flex().items_center().gap_2()
+                                .when_some(self.plugin_badge.clone(), |this, badge| {
+                                    this.child(div().px_1().rounded(px(2.)).bg(GrooveTheme::accent().alpha(0.18))
+                                        .text_xs().text_color(GrooveTheme::accent()).child(badge))
+                                })
+                                .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child(
+                                    self.notice.clone().unwrap_or_else(|| track.map(|t| t.display_artist().to_string()).unwrap_or_default()),
+                                ))),
                     )
                     .child(div().flex_1())
                     .child(self.transport(cx, s))
@@ -1986,7 +2184,8 @@ impl Groove {
             .child(
                 div().v_flex().items_center().gap_2()
                     .child(div().text_2xl().font_bold().child(title))
-                    .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist)),
+                    .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist))
+                    .child(self.np_plugin_info()),
             )
             .child(self.np_transport(cx, s))
     }
@@ -2024,7 +2223,8 @@ impl Groove {
                     .child(
                         div().v_flex().gap_1()
                             .child(div().text_3xl().font_bold().child(title))
-                            .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist)),
+                            .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist))
+                            .child(self.np_plugin_info()),
                     )
                     .child(
                         div().flex_1().min_h(px(0.)).id("lyrics-scroll")
@@ -2043,6 +2243,29 @@ impl Groove {
                     )
                     .child(self.np_transport(cx, s)),
             )
+    }
+
+    /// Plugin-provided extra info under the artist (secondary, optional).
+    fn np_plugin_info(&self) -> impl IntoElement {
+        let info = if self.config.now_playing.show_plugin_info {
+            self.plugin_np_info.as_ref()
+                .filter(|(idx, _)| Some(*idx) == self.current)
+                .map(|(_, info)| info.clone())
+        } else { None };
+        match info {
+            Some(info) => div().v_flex().items_center().gap_1()
+                .when(!info.text.is_empty(), |this| this.child(
+                    div().text_xs().text_color(GrooveTheme::text_dim()).child(info.text.clone())))
+                .when(!info.tags.is_empty(), |this| this.child(
+                    div().flex().gap_1().children(info.tags.iter().map(|tag| {
+                        div().px_1().rounded(px(2.)).border_1()
+                            .border_color(GrooveTheme::accent().alpha(0.6))
+                            .text_xs().text_color(GrooveTheme::accent())
+                            .child(tag.clone())
+                    }))))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
     fn np_transport(&self, cx: &mut Context<Self>, s: f32) -> impl IntoElement {
@@ -2346,12 +2569,27 @@ impl Groove {
                             .cursor_pointer().border_2()
                             .border_color(if active { GrooveTheme::text() } else { GrooveTheme::border() })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                GrooveTheme::set_accent(i); this.save_config(); cx.notify();
+                                GrooveTheme::set_accent(i); this.clear_plugin_theme(); this.save_config(); cx.notify();
                             }))
                             .when(active, |this| this.child(ico(IconName::Check, 15., GrooveTheme::on_accent()))))
                         .child(div().text_xs().text_color(if active { GrooveTheme::text() } else { GrooveTheme::text_dim() }).child(name.to_string()))
                 }))
             ))
+            .children(if self.plugin_themes.is_empty() { Vec::new() } else {
+                vec![setting_row("插件主题", "由已启用的 theme 插件提供，点击真正应用；点上方强调色恢复内置",
+                    div().flex().gap_2().flex_wrap()
+                        .children(self.plugin_themes.iter().enumerate().map(|(i, theme)| {
+                            let theme = theme.clone();
+                            let active = cfg.plugin_theme == format!("{}:{}", theme.plugin_id, theme.name);
+                            choice_chip(format!("theme-plugin-{i}"), theme.name.clone(), active,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.apply_plugin_theme(&theme);
+                                    this.save_config();
+                                    cx.notify();
+                                }))
+                        }))
+                ).into_any_element()]
+            })
             .child(setting_row("侧栏亚克力渐变", "侧栏后的原版风格渐变光晕", toggle_chip("cfg-acrylic", cfg.sidebar.acrylic, cx.listener(|this, _, _, cx| {
                 this.config.sidebar.acrylic = !this.config.sidebar.acrylic; this.save_config(); cx.notify();
             }))))
@@ -2456,6 +2694,9 @@ impl Groove {
             .child(setting_row("歌词", "显示时间同步歌词", toggle_chip("np-lyr", cfg.now_playing.show_lyrics, cx.listener(|this, _, _, cx| {
                 this.config.now_playing.show_lyrics = !this.config.now_playing.show_lyrics; this.save_config(); cx.notify();
             }))))
+            .child(setting_row("插件附加信息", "正在播放页艺术家下方显示插件提供的文本/标签", toggle_chip("np-plugin-info", cfg.now_playing.show_plugin_info, cx.listener(|this, _, _, cx| {
+                this.config.now_playing.show_plugin_info = !this.config.now_playing.show_plugin_info; this.save_config(); cx.notify();
+            }))))
             .child(setting_row("侧边栏", "收起后获得更大的浏览空间", div().flex().gap_2()
                 .child(choice_chip("sidebar-open", "展开", !self.sidebar_collapsed, cx.listener(|this, _, _, cx| {
                     this.sidebar_collapsed = false; this.save_config(); cx.notify();
@@ -2512,6 +2753,19 @@ impl Groove {
                     }))
                 }))
             ))
+            .children(if self.plugin_eq_presets.is_empty() { Vec::new() } else {
+                vec![setting_row("插件预设", "由已启用的 eq-preset 插件提供，点击真正应用到均衡器",
+                    div().flex().gap_2().flex_wrap()
+                        .children(self.plugin_eq_presets.iter().enumerate().map(|(i, preset)| {
+                            let preset = preset.clone();
+                            let active = cfg.equalizer.preset == format!("插件:{}", preset.name);
+                            choice_chip(format!("eq-plugin-{i}"), preset.name.clone(), active,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.apply_plugin_eq_preset(&preset, window, cx);
+                                }))
+                        }))
+                ).into_any_element()]
+            })
             .child(setting_row("详细调节", "频段滑块 · 前置放大 · 实时频率响应曲线", choice_chip("eq-open-panel", "打开均衡器面板", false, cx.listener(|this, _, _, cx| {
                 this.eq_open = true; this.queue_open = false; cx.notify();
             }))))
@@ -2546,6 +2800,10 @@ impl Groove {
                 if self.playing { "播放中" } else { "已暂停" }, self.nav_ids().len(), self.volume * 100.0)))
             .child(debug_row("当前歌曲", current_track.map(|t| format!("{} - {}", t.display_title(), t.display_artist())).unwrap_or_else(|| "无".into())))
             .child(debug_row("格式信息", current_track.map(|t| t.quality_text()).unwrap_or_else(|| "-".into())))
+            .child(debug_row("元数据来源", current_track.map(|t| {
+                if t.genre.trim().is_empty() { t.metadata_source.clone() }
+                else { format!("{} · 流派 {}", t.metadata_source, t.genre) }
+            }).unwrap_or_else(|| "-".into())))
             .child(debug_row("歌词来源", current_track.map(|t| t.lyrics_source.clone()).unwrap_or_else(|| "-".into())))
             .child(debug_row("文件路径", current_track.map(|t| t.path.display().to_string()).unwrap_or_else(|| "-".into())))
             .child(debug_row("配置文件", Config::path().display().to_string()))
@@ -2571,7 +2829,18 @@ impl Groove {
                         toggle_chip(&format!("plugin-{id}"), enabled, cx.listener(move |this, _, _, cx| {
                             let on = !this.config.plugins.enabled.contains(&id);
                             plugin::set_enabled(&mut this.config.plugins.enabled, &id, on);
+                            if !on {
+                                this.plugin_eq_presets.retain(|p| p.plugin_id != id);
+                                this.plugin_themes.retain(|t| t.plugin_id != id);
+                                if this.config.plugin_theme.starts_with(&format!("{id}:")) {
+                                    this.clear_plugin_theme();
+                                }
+                                if this.plugin_np_info.as_ref().map(|(_, i)| i.plugin_id == id).unwrap_or(false) {
+                                    this.plugin_np_info = None;
+                                }
+                            }
                             this.save_config();
+                            this.refresh_plugin_eq_presets(cx);
                             cx.notify();
                         })),
                     ).into_any_element()

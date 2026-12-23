@@ -136,6 +136,7 @@ fn read_track(path: &Path, cache_dir: &Path, id: usize) -> Result<Track> {
     let album = get(ItemKey::AlbumTitle).unwrap_or_default();
     let year = get(ItemKey::Year)
         .and_then(|s| s.chars().take(4).collect::<String>().parse::<u32>().ok());
+    let genre = get(ItemKey::Genre).unwrap_or_default();
     let track_number = get(ItemKey::TrackNumber)
         .and_then(|s| s.split('/').next().and_then(|n| n.trim().parse::<u32>().ok()))
         .unwrap_or(0);
@@ -225,6 +226,8 @@ fn read_track(path: &Path, cache_dir: &Path, id: usize) -> Result<Track> {
         duration,
         track_number,
         year,
+        genre,
+        metadata_source: "文件标签".to_string(),
         cover,
         cover_blur,
         lyrics,

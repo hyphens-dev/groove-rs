@@ -111,6 +111,8 @@ pub struct NowPlayingConfig {
     pub show_volume: bool,
     pub show_queue_button: bool,
     pub show_fullscreen_button: bool,
+    /// Show plugin-provided extra info under the artist.
+    pub show_plugin_info: bool,
 }
 
 impl Default for NowPlayingConfig {
@@ -123,6 +125,7 @@ impl Default for NowPlayingConfig {
             show_volume: true,
             show_queue_button: true,
             show_fullscreen_button: true,
+            show_plugin_info: true,
         }
     }
 }
@@ -263,6 +266,8 @@ impl Default for PlaybackConfig {
 pub struct Config {
     pub mode: ThemeModeSetting,
     pub accent_index: usize,
+    /// Selected plugin theme as "<plugin_id>:<name>", empty = built-in.
+    pub plugin_theme: String,
     pub control_scale: f32,
     pub sidebar: SidebarConfig,
     pub now_playing: NowPlayingConfig,
@@ -281,6 +286,7 @@ impl Default for Config {
         Self {
             mode: ThemeModeSetting::Dark,
             accent_index: 0,
+            plugin_theme: String::new(),
             control_scale: 1.0,
             sidebar: SidebarConfig::default(),
             now_playing: NowPlayingConfig::default(),

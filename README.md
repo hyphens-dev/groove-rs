@@ -112,38 +112,13 @@ cargo run --release -- /path/to/your/music
 
 ## 插件系统
 
-进程外插件：插件是外部程序，宿主通过 stdin/stdout 的 JSON 行协议调用，每次调用独立进程、带超时，插件崩溃或卡死不影响播放。插件**默认禁用**，在设置页「插件」里手动启用后才运行，启用状态保存在配置 `plugins.enabled`。
+进程外插件：插件是外部程序，宿主通过 stdin/stdout 的 JSON 行协议调用，每次调用独立进程、带超时，插件崩溃或卡死不影响播放。插件**默认禁用**，在设置页「插件」里手动启用后才运行。
 
-**安装**：把插件目录放进默认插件目录（Windows：`%APPDATA%\groove-rs\plugins\`；Linux：`~/.config/groove-rs/plugins/`），或在配置 `plugins.search_paths` 里添加搜索路径，重启后在设置页启用。坏 manifest 会被跳过并在设置页显示原因。
+已接通八类能力：`events` 播放事件、`lyrics` 歌词提供、`metadata` 元数据补全（只填空字段、不写文件）、`scrobble` 播放统计、`eq-preset` EQ 预设、`theme` 主题、`now-playing-info` 正在播放附加信息、`badge` 播放栏徽标。
 
-**插件结构**：一个目录 + `plugin.json` manifest + 入口程序。
+安装：把插件目录放进默认插件目录（Windows：`%APPDATA%\groove-rs\plugins\`；Linux：`~/.config/groove-rs/plugins/`），重启后在设置页启用。示例在 `examples/plugins/`（now-playing-log、lyrics-demo、ui-demo）。
 
-```json
-{
-  "id": "my-plugin",
-  "name": "我的插件",
-  "version": "1.0.0",
-  "author": "you",
-  "description": "一句话说明",
-  "entry": ["python3", "main.py"],
-  "capabilities": ["events", "lyrics"]
-}
-```
-
-`entry` 是命令数组（不走 shell 拼接）；`entry[0]` 含路径分隔符或存在于插件目录时按相对路径解析，否则走 PATH。Windows 上 `.bat`/`.cmd` 入口会自动经 `cmd /C` 启动；Python 入口在 Windows 常用 `["python", "main.py"]`。
-
-**能力与协议**：宿主写入一行 JSON 后关闭 stdin。
-
-| 能力 | 触发 | 宿主发送 | 插件回复 |
-| --- | --- | --- | --- |
-| `events` | 切歌/暂停/继续 | `{"type":"event","event":"track_changed","track":{...}}` | 无需回复（3 秒超时） |
-| `lyrics` | 歌曲无本地歌词时 | `{"type":"request","id":1,"method":"lyrics","track":{...}}` | 一行 `{"id":1,"result":{"lyrics":"[00:01.00]..."}}` 或 `{"id":1,"result":null}`（5 秒超时） |
-
-`track` 含 title/artist/album/album_artist/duration_secs/path/format。歌词可返回 LRC 时间轴文本或纯文本；多个歌词插件按发现顺序依次询问，第一个可用结果生效，歌词来源在调试信息中标注为「插件 <id>」。
-
-**示例**：`examples/plugins/now-playing-log/`（事件记录到 play.log）、`examples/plugins/lyrics-demo/`（按歌名读本地 .lrc）。把示例目录拷进插件目录、设置页启用即可试。
-
-安全边界：插件是本地程序，启用即授予其以你的身份运行的权限，只启用可信来源的插件。宿主侧限制：manifest ≤64KB、响应 ≤256KB、调用超时强杀、入口命令不经 shell。
+完整协议（manifest 字段、每类能力的请求/响应、超时与安全边界、Windows 入口注意事项）见 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)。
 
 ## 架构
 

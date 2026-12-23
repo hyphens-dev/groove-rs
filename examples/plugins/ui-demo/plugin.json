@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "id": "ui-demo",
+  "name": "UI 能力演示",
+  "version": "1.0.0",
+  "author": "groove-rs",
+  "description": "演示主题/EQ预设/正在播放附加信息/徽标/元数据补全/播放统计",
+  "entry": ["python3", "main.py"],
+  "capabilities": ["theme", "eq-preset", "now-playing-info", "badge", "metadata", "scrobble"]
+}
