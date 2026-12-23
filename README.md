@@ -44,35 +44,6 @@ cargo build --release --target x86_64-pc-windows-gnu
    ```
 3. 若仍然闪退，日志会写在 `%TEMP%\groove-rs-startup.log` 和 `%TEMP%\groove-rs-crash.log`，启动阶段与崩溃位置都在里面，直接把这个文件发回来即可定位。
 
-## 界面预览
-
-| 主视图 | 正在播放（经典居中） |
-| --- | --- |
-| ![主视图](screenshot-main.png) | ![正在播放](screenshot-now-playing.png) |
-
-| 正在播放（封面左 · 歌词右） | 设置页（浅色 + 珊瑚红主题） |
-| --- | --- |
-| ![歌词布局](screenshot-now-playing-lyrics.png) | ![设置](screenshot-settings.png) |
-
-| 迷你播放器 · 封面卡片 | 迷你播放器 · 极简居中 |
-| --- | --- |
-| ![封面卡片](screenshot-mini.png) | ![极简居中](screenshot-mini-minimal.png) |
-| 迷你播放器 · 方形封面 | 迷你播放器 · 悬浮控件 |
-| --- | --- |
-| ![方形封面](screenshot-mini-square.png) | ![悬浮控件](screenshot-mini-floating.png) |
-
-| 播放队列 | 专辑详情（取色头部 + 多列曲目表） |
-| --- | --- |
-| ![播放队列](screenshot-queue.png) | ![专辑详情](screenshot-album.png) |
-
-| 自定义设置（Mode 三态 / 均衡器 / 导航项） | 设置页（深色） |
-| --- | --- |
-| ![设置](screenshot-settings-custom.png) | ![设置深色](screenshot-settings.png) |
-
-| 均衡器面板（5 段滑块 + 实时频率响应曲线） |  |
-| --- | --- |
-| ![均衡器](screenshot-equalizer.png) |  |
-
 也可以把自己的音乐目录传进去：
 
 ```bash
