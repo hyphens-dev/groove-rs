@@ -240,7 +240,7 @@ fn read_track(path: &Path, cache_dir: &Path, id: usize) -> Result<Track> {
 
 /// Parse an LRC file into timestamped lines. Supports `[mm:ss.xx]` and
 /// multiple timestamps per line, plus a trailing offset tag.
-fn parse_lrc(src: &str) -> Option<Vec<LyricLine>> {
+pub(crate) fn parse_lrc(src: &str) -> Option<Vec<LyricLine>> {
     let mut lines: Vec<LyricLine> = Vec::new();
     let mut offset_ms: i64 = 0;
     for raw in src.lines() {
@@ -310,7 +310,7 @@ fn parse_lrc_time(tag: &str) -> Option<Duration> {
 
 /// Plain (untimed) embedded lyrics: spread lines evenly over the track so
 /// the current-line highlight still moves instead of pinning to one line.
-fn plain_lyrics(text: &str, duration: Duration) -> Vec<LyricLine> {
+pub(crate) fn plain_lyrics(text: &str, duration: Duration) -> Vec<LyricLine> {
     let raw: Vec<&str> = text
         .lines()
         .map(|l| l.trim())

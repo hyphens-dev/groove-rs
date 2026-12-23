@@ -1,0 +1,9 @@
+{
+  "id": "now-playing-log",
+  "name": "播放记录",
+  "version": "1.0.0",
+  "author": "groove-rs",
+  "description": "把切歌/暂停/继续事件追加写入插件目录下的 play.log",
+  "entry": ["python3", "main.py"],
+  "capabilities": ["events"]
+}

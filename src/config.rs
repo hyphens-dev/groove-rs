@@ -368,6 +368,12 @@ impl Config {
     pub fn path() -> PathBuf {
         config_path()
     }
+
+    /// Default plugin directory, always scanned in addition to
+    /// `plugins.search_paths`.
+    pub fn plugins_dir() -> PathBuf {
+        config_dir().join("plugins")
+    }
 }
 
 #[cfg(test)]

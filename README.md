@@ -110,22 +110,40 @@ cargo run --release -- /path/to/your/music
 
 也可以直接编辑该文件做精细调整（例如把 `width_expanded` 设成任意像素值），重启应用即可加载。
 
-## 插件系统（远期规划）
+## 插件系统
 
-目标是让第三方通过插件对播放器做**深度自定义**。代码已预留扩展点骨架（`src/plugin.rs`），配置文件已预留 `plugins.enabled` 与 `plugins.search_paths`：
+进程外插件：插件是外部程序，宿主通过 stdin/stdout 的 JSON 行协议调用，每次调用独立进程、带超时，插件崩溃或卡死不影响播放。插件**默认禁用**，在设置页「插件」里手动启用后才运行，启用状态保存在配置 `plugins.enabled`。
 
-| 扩展点 | 作用 |
-| --- | --- |
-| `Navigation` | 新增/替换侧栏导航项 |
-| `Theme` | 提供自定义主题与配色 |
-| `View` | 贡献完整内容视图（如独立歌词页、可视化） |
-| `Controls` | 在播放控件行增加按钮 |
-| `AudioPipeline` | 音频处理与元数据增强 |
-| `AlbumArt` | 自定义专辑封面呈现 |
+**安装**：把插件目录放进默认插件目录（Windows：`%APPDATA%\groove-rs\plugins\`；Linux：`~/.config/groove-rs/plugins/`），或在配置 `plugins.search_paths` 里添加搜索路径，重启后在设置页启用。坏 manifest 会被跳过并在设置页显示原因。
 
-演进路线：`manifest（plugin.toml） → 搜索路径发现 → WASM/ABI 宿主 → 宿主回调注册（导航/视图/控件） → 按扩展点沙箱与权限`。
+**插件结构**：一个目录 + `plugin.json` manifest + 入口程序。
 
-当前状态：扩展点契约与注册表（`PluginRegistry`）已定义，但尚未接入动态加载；设置页「插件」分组展示当前启用的插件与配置路径。
+```json
+{
+  "id": "my-plugin",
+  "name": "我的插件",
+  "version": "1.0.0",
+  "author": "you",
+  "description": "一句话说明",
+  "entry": ["python3", "main.py"],
+  "capabilities": ["events", "lyrics"]
+}
+```
+
+`entry` 是命令数组（不走 shell 拼接）；`entry[0]` 含路径分隔符或存在于插件目录时按相对路径解析，否则走 PATH。Windows 上 `.bat`/`.cmd` 入口会自动经 `cmd /C` 启动；Python 入口在 Windows 常用 `["python", "main.py"]`。
+
+**能力与协议**：宿主写入一行 JSON 后关闭 stdin。
+
+| 能力 | 触发 | 宿主发送 | 插件回复 |
+| --- | --- | --- | --- |
+| `events` | 切歌/暂停/继续 | `{"type":"event","event":"track_changed","track":{...}}` | 无需回复（3 秒超时） |
+| `lyrics` | 歌曲无本地歌词时 | `{"type":"request","id":1,"method":"lyrics","track":{...}}` | 一行 `{"id":1,"result":{"lyrics":"[00:01.00]..."}}` 或 `{"id":1,"result":null}`（5 秒超时） |
+
+`track` 含 title/artist/album/album_artist/duration_secs/path/format。歌词可返回 LRC 时间轴文本或纯文本；多个歌词插件按发现顺序依次询问，第一个可用结果生效，歌词来源在调试信息中标注为「插件 <id>」。
+
+**示例**：`examples/plugins/now-playing-log/`（事件记录到 play.log）、`examples/plugins/lyrics-demo/`（按歌名读本地 .lrc）。把示例目录拷进插件目录、设置页启用即可试。
+
+安全边界：插件是本地程序，启用即授予其以你的身份运行的权限，只启用可信来源的插件。宿主侧限制：manifest ≤64KB、响应 ≤256KB、调用超时强杀、入口命令不经 shell。
 
 ## 架构
 
@@ -138,7 +156,7 @@ src/
 ├── model.rs      # Track / Album / 导航与播放模式模型
 ├── theme.rs      # Groove 配色 token
 ├── config.rs     # 持久化配置（serde JSON）+ 所有自定义项
-└── plugin.rs     # 插件扩展点契约与注册表（远期规划骨架）
+└── plugin.rs     # 进程外插件宿主：发现/manifest/JSON 行协议/超时隔离
 ```
 
 需求与源码的对应关系见 [`需求文档.md`](需求文档.md)；协作流程与打包规则见 [`agents.md`](agents.md)。

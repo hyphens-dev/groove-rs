@@ -1,0 +1,9 @@
+{
+  "id": "lyrics-demo",
+  "name": "歌词示例",
+  "version": "1.0.0",
+  "author": "groove-rs",
+  "description": "为无本地歌词的歌曲返回同目录 lyrics/<歌名>.lrc（演示歌词钩子）",
+  "entry": ["python3", "main.py"],
+  "capabilities": ["lyrics"]
+}

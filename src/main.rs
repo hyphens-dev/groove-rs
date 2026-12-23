@@ -275,6 +275,10 @@ struct Groove {
     /// Config-save throttling (slider drags fire many events per second).
     last_save: Option<std::time::Instant>,
     save_pending: bool,
+    /// Plugins discovered on disk at startup (enabled state in config).
+    plugins: Vec<plugin::DiscoveredPlugin>,
+    /// Plugin discovery problems, shown in Settings > Debug.
+    plugin_errors: Vec<String>,
     search_state: Entity<InputState>,
     progress_state: Entity<SliderState>,
     volume_state: Entity<SliderState>,
@@ -510,6 +514,12 @@ impl Groove {
             Some("正在扫描音乐库…".to_string())
         };
         let remember = config.playback.remember_playback;
+        let plugin_discovery = plugin::discover(&config.plugins.search_paths, &Config::plugins_dir());
+        log_startup(&format!(
+            "plugins discovered={} errors={}",
+            plugin_discovery.plugins.len(),
+            plugin_discovery.errors.len()
+        ));
         Self {
             library, audio,
             current: None, playing: false, position: Duration::ZERO,
@@ -528,6 +538,8 @@ impl Groove {
             scanning: true, lyrics_scroll: ScrollHandle::new(),
             last_lyric_scrolled: None, last_save: None, save_pending: false,
             last_seek: None, poll_ticks: 0,
+            plugins: plugin_discovery.plugins,
+            plugin_errors: plugin_discovery.errors,
             search_state, progress_state, volume_state,
             _subscriptions: subscriptions,
         }
@@ -716,6 +728,8 @@ impl Groove {
                 self.loaded = true;
                 self.playing = true;
                 self.notice = None;
+                self.plugin_event("track_changed");
+                self.plugin_lyrics(index, cx);
             }
             Err(e) => {
                 // A decode failure must not look like "playing" and must
@@ -745,6 +759,54 @@ impl Groove {
         self.play_at(index, cx);
     }
 
+    /// Notify enabled event plugins; never blocks playback.
+    fn plugin_event(&self, event: &str) {
+        if let Some(track) = self.current.and_then(|i| self.library.tracks.get(i)) {
+            plugin::notify_event(
+                &self.plugins,
+                &self.config.plugins.enabled,
+                event,
+                &plugin::TrackInfo::from(track),
+            );
+        }
+    }
+
+    /// If the track has no real lyrics, ask enabled lyrics plugins in the
+    /// background and swap the result in when it arrives.
+    fn plugin_lyrics(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(track) = self.library.tracks.get(index) else { return };
+        if !track.lyrics_source.contains("无歌词") {
+            return;
+        }
+        if !self.plugins.iter().any(|p| {
+            self.config.plugins.enabled.contains(&p.manifest.id)
+                && p.manifest.has(plugin::Capability::Lyrics)
+        }) {
+            return;
+        }
+        let plugins = self.plugins.clone();
+        let enabled = self.config.plugins.enabled.clone();
+        let info = plugin::TrackInfo::from(track);
+        let duration = track.duration;
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || plugin::request_lyrics(&plugins, &enabled, &info)).await;
+            if let Some((plugin_id, text)) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(track) = this.library.tracks.get_mut(index) {
+                        if track.lyrics_source.contains("无歌词") {
+                            track.lyrics = library::parse_lrc(&text)
+                                .unwrap_or_else(|| library::plain_lyrics(&text, duration));
+                            track.lyrics_source = format!("插件 {plugin_id}");
+                            this.last_lyric_scrolled = None;
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.current else {
             if let Some(first) = self.visible_tracks().first().copied() {
@@ -756,10 +818,12 @@ impl Groove {
         if self.playing {
             if let Some(a) = &self.audio { a.pause(); }
             self.playing = false;
+            self.plugin_event("paused");
             self.save_config();
         } else if self.loaded {
             if let Some(a) = &self.audio { a.resume(); }
             self.playing = true;
+            self.plugin_event("resumed");
         } else {
             // Restored-from-config state: nothing loaded yet, start the
             // track and seek back to the remembered position.
@@ -2491,13 +2555,31 @@ impl Groove {
                 std::env::temp_dir().join("groove-rs-crash.log").display())))
         );
 
-        let plugins = setting_group("插件 / Plugins（预览）", div().v_flex().gap_2()
+        let plugins = setting_group("插件 / Plugins", div().v_flex().gap_2()
             .child(div().text_xs().text_color(GrooveTheme::text_dim())
-                .child("插件系统处于设计阶段。配置已预留插件启用列表与搜索路径，供后续扩展导航项、主题、视图与控件。"))
-            .child(setting_row("已启用插件", "当前启用的插件 ID", div().text_sm().text_color(GrooveTheme::text_secondary())
-                .child(if cfg.plugins.enabled.is_empty() { "无".into() } else { cfg.plugins.enabled.join(", ") })))
-            .child(setting_row("配置文件", "所有设置保存在此文件", div().text_xs().text_color(GrooveTheme::text_secondary())
-                .child(Config::path().to_string_lossy().to_string())))
+                .child(format!("进程外插件：把插件目录放进 {}（或在配置 plugins.search_paths 添加路径），重启后在此启用。插件默认禁用。", Config::plugins_dir().display())))
+            .children(if self.plugins.is_empty() {
+                vec![div().text_sm().text_color(GrooveTheme::text_secondary()).child("未发现插件").into_any_element()]
+            } else {
+                self.plugins.iter().map(|plug| {
+                    let id = plug.manifest.id.clone();
+                    let enabled = cfg.plugins.enabled.contains(&id);
+                    setting_row(
+                        &format!("{} {}", plug.manifest.name, plug.manifest.version),
+                        &format!("{} · {}{}", plug.manifest.capability_labels(), plug.manifest.author,
+                            if plug.manifest.description.is_empty() { String::new() } else { format!(" · {}", plug.manifest.description) }),
+                        toggle_chip(&format!("plugin-{id}"), enabled, cx.listener(move |this, _, _, cx| {
+                            let on = !this.config.plugins.enabled.contains(&id);
+                            plugin::set_enabled(&mut this.config.plugins.enabled, &id, on);
+                            this.save_config();
+                            cx.notify();
+                        })),
+                    ).into_any_element()
+                }).collect()
+            })
+            .children(self.plugin_errors.iter().map(|e| {
+                div().text_xs().text_color(GrooveTheme::text_dim()).child(format!("⚠ {e}")).into_any_element()
+            }))
         );
 
         div().flex_1().min_w_0().h_full().id("settings-scroll")
