@@ -1,0 +1,66 @@
+# 放到 groove-rs 仓库的 .github/workflows/windows.yml
+# 在 GitHub 的真 Windows 机器（windows-latest）上跑测试 + 原生构建，
+# 不再靠 Linux 交叉编译猜 Windows 能不能跑。
+name: Windows 构建与测试
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # 也可在 Actions 页手动触发
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # 与本地打包一致：gpui 在高优化级别下出过崩溃包，固定 opt-level=1
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      # .cargo/config.toml 里也有，这里再写一遍防漏
+      RUSTC_BOOTSTRAP: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # 字体以 base64 文本入库，构建前还原（快照推送不支持二进制）
+      - name: 还原字体资源
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("assets/DejaVuSans.ttf", [Convert]::FromBase64String((Get-Content -Raw assets/DejaVuSans.ttf.b64)))
+          [IO.File]::WriteAllBytes("assets/DejaVuSans-Bold.ttf", [Convert]::FromBase64String((Get-Content -Raw assets/DejaVuSans-Bold.ttf.b64)))
+
+      # rust-toolchain.toml 已指定 nightly，rustup 会自动装对应工具链
+      - name: 显示工具链版本
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: 缓存 cargo 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-cargo-
+
+      - name: 在 Windows 上跑测试
+        run: cargo test --locked
+
+      - name: 在 Windows 上原生构建 release
+        run: cargo build --release --locked
+
+      - name: 检查 exe 依赖的 DLL
+        shell: pwsh
+        run: |
+          $exe = "target/release/groove-rs.exe"
+          if (-not (Test-Path $exe)) { throw "没找到 $exe" }
+          Get-Item $exe | Select-Object Name, Length
+          # dumpbin 在 VS 工具链里；找不到就跳过，不让这步拖垮构建
+          $dumpbin = Get-Command dumpbin -ErrorAction SilentlyContinue
+          if ($dumpbin) { dumpbin /dependents $exe } else { Write-Host "dumpbin 不在 PATH，跳过 DLL 检查" }
+
+      - name: 上传 Windows exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: groove-rs-windows
+          path: target/release/groove-rs.exe
+          if-no-files-found: error
