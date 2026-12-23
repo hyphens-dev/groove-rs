@@ -1,0 +1,33 @@
+[package]
+name = "groove-rs"
+version = "0.2.2"
+edition = "2021"
+description = "A Groove Music-inspired desktop music player built with GPUI Kit"
+
+[dependencies]
+gpui-kit = "0.12"
+# Explicit features: default rodio has no raw-AAC/ALAC/AIFF decoding, yet the
+# scanner lists .aac/.m4a — ALAC-in-M4A and ADTS AAC used to fail silently.
+# Opus has no symphonia codec at all, so it is not scanned (see library.rs).
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav", "dither", "symphonia-aac", "symphonia-alac", "symphonia-aiff"] }
+lofty = "0.25"
+walkdir = "2"
+anyhow = "1"
+tracing = "0.1"
+image = "0.25"
+smol = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+
+[patch.crates-io]
+gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+# Embed HLSL sources and compile at runtime so the Windows binary is
+# self-contained and can be cross-compiled on Linux without Windows-only fxc.
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+# opt-level=1 is deliberate: the Windows build at opt-level=3 hit a
+# use-after-free in gpui-base VirtualList teardown (0xC0000005 on launch).
+# Keep release builds at 1 until that upstream issue is fixed.
+[profile.release]
+opt-level = 1
