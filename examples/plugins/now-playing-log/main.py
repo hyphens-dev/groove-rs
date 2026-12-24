@@ -3,8 +3,8 @@
 
 Protocol: host writes one JSON line to stdin, e.g.
 {"type":"event","event":"track_changed","track":{"title":...,"artist":...}}
-Events need no reply. Windows: change entry to ["python","main.py"]
-in plugin.json if python3 is not on PATH.
+Events need no reply. Entry stays ["python3","main.py"] on Windows too:
+the host falls back to python / py -3 there. stdin/stdout are UTF-8.
 """
 import json
 import sys

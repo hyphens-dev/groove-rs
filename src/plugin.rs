@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Manifest file name inside each plugin directory.
 pub const MANIFEST_NAME: &str = "plugin.json";
@@ -36,6 +36,44 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wire protocol version sent as `"protocol":1` on every line. Manifests
 /// without `protocol_version` are treated as v1 (pre-versioning plugins).
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Most recent plugin failure as "<plugin id>: <reason>", shown in
+/// Settings > Debug. Plugin calls happen on background threads, so the
+/// record lives in a global instead of being threaded back through every
+/// request helper. Also appended to a log file next to the startup log.
+static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn last_failure() -> Option<String> {
+    LAST_FAILURE.lock().unwrap().clone()
+}
+
+pub fn failure_log_path() -> PathBuf {
+    std::env::temp_dir().join("groove-rs-plugin.log")
+}
+
+fn record_failure(plugin_id: &str, reason: &str) {
+    let line = format!("{plugin_id}: {reason}").replace(['\n', '\r'], " ");
+    *LAST_FAILURE.lock().unwrap() = Some(line.clone());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(failure_log_path())
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A reply line that is not JSON at all is a plugin bug worth surfacing;
+/// valid JSON with `result: null` / missing fields is a legitimate
+/// "nothing for you" and stays silent. Returns true when usable.
+fn check_reply_json(plugin_id: &str, reply: &str) -> bool {
+    if serde_json::from_str::<serde_json::Value>(reply.trim()).is_err() {
+        record_failure(plugin_id, "回复不是有效 JSON");
+        false
+    } else {
+        true
+    }
+}
 
 /// What a plugin declares it can do in its manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,52 +347,6 @@ fn interpreter_candidates(program: &str) -> Vec<(String, Vec<&'static str>)> {
     vec![(program.to_string(), vec![])]
 }
 
-fn spawn_plugin(plugin: &DiscoveredPlugin) -> std::io::Result<Child> {
-    let entry = &plugin.manifest.entry;
-    let mut last_err: Option<std::io::Error> = None;
-    for (name, lead_args) in interpreter_candidates(&entry[0]) {
-        let program = resolve_program(&name, &plugin.dir);
-        let mut cmd;
-        // Windows cannot exec .bat/.cmd directly; route those through cmd.exe
-        // with the script as a single argument (still no shell concatenation
-        // of plugin-controlled strings beyond argv).
-        #[cfg(target_os = "windows")]
-        {
-            let lower = program.to_string_lossy().to_lowercase();
-            if lower.ends_with(".bat") || lower.ends_with(".cmd") {
-                cmd = Command::new("cmd");
-                cmd.arg("/C").arg(&program).args(&lead_args).args(&entry[1..]);
-            } else {
-                cmd = Command::new(&program);
-                cmd.args(&lead_args).args(&entry[1..]);
-            }
-            // The host is a GUI-subsystem app with no console; without
-            // CREATE_NO_WINDOW every console plugin (python, cmd, ...)
-            // would flash a black window on each playback event.
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            cmd = Command::new(&program);
-            cmd.args(&lead_args).args(&entry[1..]);
-        }
-        match cmd
-            .current_dir(&plugin.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => return Ok(child),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => last_err = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)))
-}
-
 fn resolve_program(program: &str, dir: &Path) -> PathBuf {
     let p = Path::new(program);
     if p.is_absolute() {
@@ -368,43 +360,286 @@ fn resolve_program(program: &str, dir: &Path) -> PathBuf {
     }
 }
 
-/// Send one line to a plugin and optionally read one response line, with a
-/// hard timeout. The child is always reaped; on timeout it is killed.
-fn invoke(plugin: &DiscoveredPlugin, line: &str, timeout: Duration, want_reply: bool) -> Option<String> {
-    let mut child = spawn_plugin(plugin).ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{line}");
-        // Dropping stdin closes it: plugins read one line / EOF.
+fn spawn_candidate(
+    plugin: &DiscoveredPlugin,
+    name: &str,
+    lead_args: &[&str],
+) -> std::io::Result<Child> {
+    let entry = &plugin.manifest.entry;
+    let program = resolve_program(name, &plugin.dir);
+    let mut cmd;
+    // Windows cannot exec .bat/.cmd directly; route those through cmd.exe
+    // with the script as a single argument (still no shell concatenation
+    // of plugin-controlled strings beyond argv).
+    #[cfg(target_os = "windows")]
+    {
+        let lower = program.to_string_lossy().to_lowercase();
+        if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+            cmd = Command::new("cmd");
+            cmd.arg("/C").arg(&program).args(lead_args).args(&entry[1..]);
+        } else {
+            cmd = Command::new(&program);
+            cmd.args(lead_args).args(&entry[1..]);
+        }
+        // The host is a GUI-subsystem app with no console; without
+        // CREATE_NO_WINDOW every console plugin (python, cmd, ...)
+        // would flash a black window on each playback event.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let stdout = child.stdout.take();
-    let (tx, rx) = mpsc::channel::<Option<String>>();
-    std::thread::spawn(move || {
-        let reply = stdout.and_then(|out| {
-            let mut reader = BufReader::new(out.take(MAX_RESPONSE_BYTES as u64 + 1));
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) | Err(_) => None,
-                Ok(_) => Some(buf),
-            }
-        });
-        let _ = tx.send(reply);
-    });
-    let reply = if want_reply {
-        rx.recv_timeout(timeout).ok().flatten()
-    } else {
-        // Events: still bound the child's lifetime so a hung plugin does
-        // not accumulate processes on every track change.
-        let _ = rx.recv_timeout(timeout);
-        None
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd = Command::new(&program);
+        cmd.args(lead_args).args(&entry[1..]);
+    }
+    cmd.current_dir(&plugin.dir)
+        // Protocol lines are UTF-8 both ways. Without this, Python on
+        // Windows decodes stdin with the locale code page (e.g. GBK) and
+        // json.loads explodes on non-ASCII track names.
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Captured (capped) so failures can show why, and so the Microsoft
+        // Store python stub can be told apart from a plugin traceback.
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+/// Microsoft Store app-execution-alias stub message, e.g. "Python was not
+/// found; run without arguments to install from the Microsoft Store...".
+fn is_store_stub(stderr: &str) -> bool {
+    let s = stderr.to_lowercase();
+    s.contains("microsoft store") || s.contains("app execution alias")
+}
+
+/// Kill a timed-out plugin and, on Windows, its whole process tree: a
+/// plugin that spawned helpers (cmd -> python, a shell script's children)
+/// would otherwise leak them on every hang. Unix has no process group set
+/// up here, so only the direct child is killed there.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+enum StdoutOutcome {
+    Line(String),
+    Empty,
+    InvalidUtf8,
+    Oversized,
+}
+
+/// Outcome of one spawn attempt. `RetryNext` means the interpreter itself
+/// looks broken (Store stub / missing) rather than the plugin, so the next
+/// candidate interpreter may be tried — requests only, never events, whose
+/// side effects must not run twice.
+enum Attempt {
+    Reply(Option<String>),
+    RetryNext(String),
+    Failed,
+}
+
+fn invoke_once(
+    plugin: &DiscoveredPlugin,
+    name: &str,
+    lead_args: &[&str],
+    line: &str,
+    timeout: Duration,
+    want_reply: bool,
+    may_retry: bool,
+) -> Attempt {
+    let id = &plugin.manifest.id;
+    let mut child = match spawn_candidate(plugin, name, lead_args) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && may_retry => {
+            return Attempt::RetryNext(format!("启动失败（找不到 {name}）: {e}"));
+        }
+        Err(e) => {
+            record_failure(id, &format!("启动失败: {e}"));
+            return Attempt::Failed;
+        }
     };
-    match child.try_wait() {
-        Ok(Some(_)) => {}
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
+    if let Some(mut stdin) = child.stdin.take() {
+        // Write on a thread: a plugin that never reads stdin must not block
+        // us once the pipe buffer fills. Dropping stdin closes it: plugins
+        // read one line / EOF.
+        let line = line.to_string();
+        std::thread::spawn(move || {
+            let _ = writeln!(stdin, "{line}");
+        });
+    }
+    let (out_tx, out_rx) = mpsc::channel::<StdoutOutcome>();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(out.take(MAX_RESPONSE_BYTES as u64 + 1));
+            let mut buf = Vec::new();
+            let outcome = match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => StdoutOutcome::Empty,
+                Ok(_) if buf.len() > MAX_RESPONSE_BYTES => StdoutOutcome::Oversized,
+                Ok(_) => match String::from_utf8(buf) {
+                    Ok(s) if s.trim().is_empty() => StdoutOutcome::Empty,
+                    Ok(s) => StdoutOutcome::Line(s),
+                    Err(_) => StdoutOutcome::InvalidUtf8,
+                },
+            };
+            let _ = out_tx.send(outcome);
+            // Drain (bounded) so a chatty plugin cannot block on a full pipe
+            // and get itself timeout-killed after answering.
+            let _ = std::io::copy(&mut reader.take(4 * 1024 * 1024), &mut std::io::sink());
+        });
+    }
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            // Keep the first 4KB for the failure record, drain the rest so
+            // the plugin never blocks writing stderr.
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::new();
+            let _ = reader.by_ref().take(4096).read_to_end(&mut buf);
+            let _ = err_tx.send(String::from_utf8_lossy(&buf).trim().to_string());
+            let _ = std::io::copy(&mut reader.take(4 * 1024 * 1024), &mut std::io::sink());
+        });
+    }
+
+    // Wait for exit, the reply line (requests), or the deadline. Events get
+    // their full timeout even if they print something; a request that has
+    // already answered does not need to linger.
+    let deadline = Instant::now() + timeout;
+    let mut reply: Option<StdoutOutcome> = None;
+    let mut status = None;
+    let mut timed_out = false;
+    loop {
+        if want_reply && reply.is_none() {
+            if let Ok(outcome) = out_rx.try_recv() {
+                let answered = matches!(outcome, StdoutOutcome::Line(_));
+                reply = Some(outcome);
+                if answered {
+                    break;
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
         }
     }
-    reply
+    if status.is_none() {
+        // Timed out, or answered but still running: either way it does not
+        // get to outlive the call.
+        kill_process_tree(&mut child);
+    }
+    if reply.is_none() {
+        // Reader ends at EOF once the child (and its pipe) is gone; the
+        // grace bound covers grandchildren still holding stdout open.
+        reply = out_rx.recv_timeout(Duration::from_millis(500)).ok();
+    }
+    let stderr = err_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
+
+    if timed_out {
+        record_failure(id, &format!("超时（{} 秒）已强杀", timeout.as_secs()));
+        return Attempt::Failed;
+    }
+    match reply {
+        Some(StdoutOutcome::Line(text)) => {
+            // A request that answered is usable even if it then exits
+            // nonzero; an event handler that crashed is a failure even if
+            // it printed something on the way down.
+            if !want_reply {
+                if let Some(s) = status {
+                    if !s.success() {
+                        let code = s
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "信号终止".into());
+                        record_failure(id, &format!("退出码非零（{code}）"));
+                    }
+                }
+            }
+            Attempt::Reply(Some(text))
+        }
+        Some(StdoutOutcome::InvalidUtf8) => {
+            record_failure(id, "stdout 不是 UTF-8（协议要求 UTF-8）");
+            Attempt::Failed
+        }
+        Some(StdoutOutcome::Oversized) => {
+            record_failure(id, "回复超过 256KB 上限，已丢弃");
+            Attempt::Failed
+        }
+        _ => {
+            // No usable stdout. Exit 0 with no output is a legitimate
+            // "no result" for requests and normal for events.
+            match status {
+                Some(s) if !s.success() => {
+                    let code = s
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "信号终止".into());
+                    let reason = if stderr.is_empty() {
+                        format!("退出码非零（{code}）且无输出")
+                    } else {
+                        let snippet: String = stderr.chars().take(200).collect();
+                        format!("退出码非零（{code}）: {snippet}")
+                    };
+                    // Retry the next interpreter only when this looks like a
+                    // broken interpreter, not a plugin error: a plugin crash
+                    // leaves a traceback on stderr, the Store stub leaves its
+                    // own recognisable message (or nothing).
+                    if may_retry && want_reply && (stderr.is_empty() || is_store_stub(&stderr)) {
+                        Attempt::RetryNext(reason)
+                    } else {
+                        record_failure(id, &reason);
+                        Attempt::Failed
+                    }
+                }
+                _ => Attempt::Reply(None),
+            }
+        }
+    }
+}
+
+/// Send one line to a plugin and optionally read one response line, with a
+/// hard timeout. The child is always reaped; on timeout it is killed.
+/// Bare `python`/`python3` entries on Windows fall through the interpreter
+/// candidates when one turns out to be missing or the Store stub.
+fn invoke(plugin: &DiscoveredPlugin, line: &str, timeout: Duration, want_reply: bool) -> Option<String> {
+    let candidates = interpreter_candidates(&plugin.manifest.entry[0]);
+    let last = candidates.len() - 1;
+    for (i, (name, lead_args)) in candidates.iter().enumerate() {
+        match invoke_once(plugin, name, lead_args, line, timeout, want_reply, i < last) {
+            Attempt::Reply(reply) => return reply,
+            Attempt::Failed => return None,
+            Attempt::RetryNext(reason) => {
+                if i == last {
+                    record_failure(&plugin.manifest.id, &reason);
+                    return None;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Fire a playback event at every enabled `events` plugin. Runs on
@@ -445,8 +680,10 @@ fn request_lyrics_with_timeout(
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::Lyrics))
     {
         if let Some(reply) = invoke(plugin, &line, timeout, true) {
+            if check_reply_json(&plugin.manifest.id, &reply) {
             if let Some(text) = parse_lyrics_response(&reply) {
                 return Some((plugin.manifest.id.clone(), text));
+            }
             }
         }
     }
@@ -509,18 +746,32 @@ pub fn request_metadata(
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::Metadata))
     {
         if let Some(reply) = invoke(plugin, &line, REQUEST_TIMEOUT, true) {
-            if let Some(patch) = parse_metadata_response(&reply) {
-                return Some((plugin.manifest.id.clone(), patch));
+            if check_reply_json(&plugin.manifest.id, &reply) {
+                if let Some(patch) = parse_metadata_response(&reply) {
+                    return Some((plugin.manifest.id.clone(), patch));
+                }
             }
         }
     }
     None
 }
 
-/// Scrobble threshold: played at least half the track or 4 minutes,
-/// whichever comes first; tracks under 30s never scrobble.
-pub fn scrobble_due(position_secs: f64, duration_secs: f64) -> bool {
-    duration_secs > 30.0 && position_secs >= (duration_secs * 0.5).min(240.0)
+/// Scrobble threshold: actually listened to at least half the track or
+/// 4 minutes, whichever comes first; tracks under 30s never scrobble.
+/// `listened_secs` is accumulated real playing time — seeking forward
+/// must not count, so this is deliberately not the playback position.
+pub fn scrobble_due(listened_secs: f64, duration_secs: f64) -> bool {
+    duration_secs > 30.0 && listened_secs >= (duration_secs * 0.5).min(240.0)
+}
+
+/// How much of the elapsed wall-clock time between two playback polls
+/// counts as listening. Paused time counts nothing; a long gap (system
+/// sleep, debugger, stalled UI) is capped so it cannot fake a listen.
+pub fn listened_delta(elapsed: Duration, playing: bool) -> f64 {
+    if !playing {
+        return 0.0;
+    }
+    elapsed.as_secs_f64().clamp(0.0, 1.0)
 }
 
 pub fn scrobble_line(track: &TrackInfo, played_secs: f64) -> String {
@@ -591,7 +842,9 @@ pub fn request_eq_presets(plugins: &[DiscoveredPlugin], enabled: &[String]) -> V
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::EqPreset))
     {
         if let Some(reply) = invoke(plugin, &line, REQUEST_TIMEOUT, true) {
-            out.extend(parse_eq_presets_response(&reply, &plugin.manifest.id));
+            if check_reply_json(&plugin.manifest.id, &reply) {
+                out.extend(parse_eq_presets_response(&reply, &plugin.manifest.id));
+            }
         }
     }
     out
@@ -662,7 +915,9 @@ pub fn request_themes(plugins: &[DiscoveredPlugin], enabled: &[String]) -> Vec<P
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::Theme))
     {
         if let Some(reply) = invoke(plugin, &line, REQUEST_TIMEOUT, true) {
-            out.extend(parse_themes_response(&reply, &plugin.manifest.id));
+            if check_reply_json(&plugin.manifest.id, &reply) {
+                out.extend(parse_themes_response(&reply, &plugin.manifest.id));
+            }
         }
     }
     out
@@ -707,8 +962,10 @@ pub fn request_now_playing_info(
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::NowPlayingInfo))
     {
         if let Some(reply) = invoke(plugin, &line, REQUEST_TIMEOUT, true) {
-            if let Some(info) = parse_now_playing_info_response(&reply, &plugin.manifest.id) {
-                return Some(info);
+            if check_reply_json(&plugin.manifest.id, &reply) {
+                if let Some(info) = parse_now_playing_info_response(&reply, &plugin.manifest.id) {
+                    return Some(info);
+                }
             }
         }
     }
@@ -728,17 +985,21 @@ pub fn parse_badge_response(line: &str) -> Option<String> {
     if text.trim().is_empty() { None } else { Some(text) }
 }
 
-/// First enabled badge plugin with a usable answer wins.
+/// First enabled badge plugin with a usable answer wins. Returns
+/// (plugin_id, text) so the host can clear exactly this plugin's badge
+/// when it is disabled, instead of leaving a stale badge behind.
 pub fn request_badge(
     plugins: &[DiscoveredPlugin], enabled: &[String], track: Option<&TrackInfo>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let line = badge_request_line(track);
     for plugin in plugins.iter()
         .filter(|p| enabled.contains(&p.manifest.id) && p.manifest.has(Capability::Badge))
     {
         if let Some(reply) = invoke(plugin, &line, REQUEST_TIMEOUT, true) {
-            if let Some(text) = parse_badge_response(&reply) {
-                return Some(text);
+            if check_reply_json(&plugin.manifest.id, &reply) {
+                if let Some(text) = parse_badge_response(&reply) {
+                    return Some((plugin.manifest.id.clone(), text));
+                }
             }
         }
     }
@@ -891,6 +1152,51 @@ mod tests {
         assert!(none.is_none());
         assert!(start.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_failures_are_recorded_not_silent() {
+        // Unique id per run: assertions read the append-only failure log,
+        // which parallel tests also write to.
+        let pid = std::process::id();
+        let track = TrackInfo {
+            title: "S".into(), artist: "A".into(), album: String::new(),
+            album_artist: String::new(), duration_secs: 200.0, year: None,
+            genre: String::new(), path: String::new(), format: String::new(),
+        };
+        let cases: [(&str, &str, &str); 3] = [
+            ("badjson", "printf '%s\\n' 'not json'\n", "回复不是有效 JSON"),
+            ("nonzero", "echo boom >&2\nexit 3\n", "退出码非零（3）: boom"),
+            ("badutf8", "printf '\\377\\n'\n", "stdout 不是 UTF-8"),
+        ];
+        for (name, script, reason) in cases {
+            let id = format!("fail-{name}-{pid}");
+            let manifest = format!(
+                r#"{{"id":"{id}","name":"F","entry":["sh","plug.sh"],"capabilities":["lyrics","badge"]}}"#);
+            let root = temp_plugin(&format!("fail-{name}"), &manifest, Some(("plug.sh", script)));
+            let found = discover(&[root.to_string_lossy().to_string()], Path::new("/nonexistent-groove"));
+            assert!(request_lyrics(&found.plugins, &[id.clone()], &track).is_none());
+            let log = std::fs::read_to_string(failure_log_path()).unwrap_or_default();
+            assert!(log.contains(&format!("{id}: {reason}")), "missing {id}: {reason} in log");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Badge answers carry the plugin id so the host can clear by id.
+        let id = format!("badge-ok-{pid}");
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"B","entry":["sh","plug.sh"],"capabilities":["badge"]}}"#);
+        let root = temp_plugin("badge-ok", &manifest,
+            Some(("plug.sh", "read line\nprintf '%s\\n' '{\"id\":1,\"result\":{\"text\":\"Hi\"}}'\n")));
+        let found = discover(&[root.to_string_lossy().to_string()], Path::new("/nonexistent-groove"));
+        assert_eq!(request_badge(&found.plugins, &[id.clone()], Some(&track)),
+            Some((id, "Hi".to_string())));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(is_store_stub("Python was not found; install from the Microsoft Store"));
+        assert!(!is_store_stub("Traceback (most recent call last)"));
+        assert_eq!(listened_delta(Duration::from_millis(200), true), 0.2);
+        assert_eq!(listened_delta(Duration::from_millis(200), false), 0.0);
+        assert_eq!(listened_delta(Duration::from_secs(3600), true), 1.0);
     }
 
     #[test]

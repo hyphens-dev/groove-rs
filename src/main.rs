@@ -283,9 +283,15 @@ struct Groove {
     plugin_eq_presets: Vec<plugin::PluginEqPreset>,
     /// Track index already scrobbled for the current playback.
     scrobbled_for: Option<usize>,
+    /// Real seconds spent in `playing` state on the current track, for the
+    /// scrobble threshold. Seeking does not add to this.
+    listened_secs: f64,
+    /// Last poll instant, to accumulate `listened_secs` by elapsed time.
+    last_listen_tick: Option<std::time::Instant>,
     plugin_themes: Vec<plugin::PluginTheme>,
     plugin_np_info: Option<(usize, plugin::NowPlayingInfo)>,
-    plugin_badge: Option<String>,
+    /// (plugin_id, text) so disabling that plugin clears exactly its badge.
+    plugin_badge: Option<(String, String)>,
     search_state: Entity<InputState>,
     progress_state: Entity<SliderState>,
     volume_state: Entity<SliderState>,
@@ -470,6 +476,18 @@ impl Groove {
                             this.last_save = Some(std::time::Instant::now());
                             this.config.save();
                         }
+                        // Accumulate real listening time for scrobble:
+                        // only while actually playing, by elapsed time, so
+                        // dragging the progress bar cannot fake a listen.
+                        {
+                            let now = std::time::Instant::now();
+                            if let Some(last) = this.last_listen_tick {
+                                this.listened_secs += plugin::listened_delta(
+                                    now.duration_since(last),
+                                    this.playing && this.loaded && this.current.is_some());
+                            }
+                            this.last_listen_tick = Some(now);
+                        }
                         if this.playing {
                             let finished = this.loaded
                                 && this.audio.as_ref().map(|a| a.finished()).unwrap_or(false);
@@ -481,14 +499,14 @@ impl Groove {
                                     if this.scrobbled_for != Some(id) {
                                         if let Some(track) = this.library.tracks.get(id) {
                                             if plugin::scrobble_due(
-                                                this.position.as_secs_f64(),
+                                                this.listened_secs,
                                                 track.duration.as_secs_f64()) {
                                                 this.scrobbled_for = Some(id);
                                                 plugin::notify_scrobble(
                                                     &this.plugins,
                                                     &this.config.plugins.enabled,
                                                     &plugin::TrackInfo::from(track),
-                                                    this.position.as_secs_f64());
+                                                    this.listened_secs);
                                             }
                                         }
                                     }
@@ -558,14 +576,20 @@ impl Groove {
                          plugin::request_badge(&plugins, &enabled, None))
                     }).await;
                     let _ = this.update(cx, |this, cx| {
-                        this.plugin_eq_presets = presets;
-                        this.plugin_themes = themes;
-                        this.plugin_badge = badge;
+                        // The user may have disabled a plugin while this was
+                        // in flight; never resurrect its chips/badge.
+                        let enabled = this.config.plugins.enabled.clone();
+                        this.plugin_eq_presets = presets.into_iter()
+                            .filter(|p| enabled.contains(&p.plugin_id)).collect();
+                        this.plugin_themes = themes.into_iter()
+                            .filter(|t| enabled.contains(&t.plugin_id)).collect();
+                        this.plugin_badge = badge
+                            .filter(|(id, _)| enabled.contains(id));
                         let selected = this.config.plugin_theme.clone();
                         if !selected.is_empty() {
                             if let Some(theme) = this.plugin_themes.iter()
                                 .find(|t| format!("{}:{}", t.plugin_id, t.name) == selected).cloned() {
-                                this.apply_plugin_theme(&theme);
+                                this.apply_plugin_theme(&theme, None, cx);
                             }
                         }
                         cx.notify();
@@ -595,6 +619,8 @@ impl Groove {
             plugin_errors: plugin_discovery.errors,
             plugin_eq_presets: Vec::new(),
             scrobbled_for: None,
+            listened_secs: 0.0,
+            last_listen_tick: None,
             plugin_themes: Vec::new(),
             plugin_np_info: None,
             plugin_badge: None,
@@ -630,7 +656,7 @@ impl Groove {
 
     /// Apply an EQ preset offered by a plugin.
     fn apply_plugin_eq_preset(&mut self, preset: &plugin::PluginEqPreset, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.equalizer.preset = format!("插件:{}", preset.name);
+        self.config.equalizer.preset = format!("插件:{}:{}", preset.plugin_id, preset.name);
         self.config.equalizer.bands = preset.bands;
         self.config.equalizer.preamp = preset.preamp;
         self.eq_snapshot.bands = preset.bands;
@@ -648,20 +674,36 @@ impl Groove {
     fn refresh_plugin_eq_presets(&self, cx: &mut Context<Self>) {
         let plugins = self.plugins.clone();
         let enabled = self.config.plugins.enabled.clone();
+        // Badge too, so enabling a badge plugin shows it without waiting
+        // for the next track change (track = current, or none yet).
+        let badge_for = self.current;
+        let badge_track = badge_for
+            .and_then(|i| self.library.tracks.get(i))
+            .map(plugin::TrackInfo::from);
         cx.spawn(async move |this, cx| {
-            let (presets, themes) = smol::unblock(move || {
+            let (presets, themes, badge) = smol::unblock(move || {
                 (plugin::request_eq_presets(&plugins, &enabled),
-                 plugin::request_themes(&plugins, &enabled))
+                 plugin::request_themes(&plugins, &enabled),
+                 plugin::request_badge(&plugins, &enabled, badge_track.as_ref()))
             }).await;
             let _ = this.update(cx, |this, cx| {
-                this.plugin_eq_presets = presets;
-                this.plugin_themes = themes;
+                // Filter by the *current* enabled list: a plugin disabled
+                // while this refresh was in flight must not come back.
+                let enabled = this.config.plugins.enabled.clone();
+                this.plugin_eq_presets = presets.into_iter()
+                    .filter(|p| enabled.contains(&p.plugin_id)).collect();
+                this.plugin_themes = themes.into_iter()
+                    .filter(|t| enabled.contains(&t.plugin_id)).collect();
+                if this.current == badge_for {
+                    this.plugin_badge = badge
+                        .filter(|(id, _)| enabled.contains(id));
+                }
                 // Re-apply the persisted plugin theme if still offered.
                 let selected = this.config.plugin_theme.clone();
                 if !selected.is_empty() {
                     if let Some(theme) = this.plugin_themes.iter()
                         .find(|t| format!("{}:{}", t.plugin_id, t.name) == selected).cloned() {
-                        this.apply_plugin_theme(&theme);
+                        this.apply_plugin_theme(&theme, None, cx);
                     }
                 }
                 cx.notify();
@@ -669,8 +711,33 @@ impl Groove {
         }).detach();
     }
 
-    fn apply_plugin_theme(&mut self, theme: &plugin::PluginTheme) {
-        if let Some(dark) = theme.dark { GrooveTheme::set_dark(dark); }
+    /// Concrete dark flag for the configured mode. `System` needs the
+    /// window appearance, which background callbacks do not have; they pass
+    /// `None` and the current resolved flag is kept.
+    fn resolved_dark(&self, system_dark: Option<bool>) -> Option<bool> {
+        match self.config.mode {
+            ThemeModeSetting::Light => Some(false),
+            ThemeModeSetting::Dark => Some(true),
+            ThemeModeSetting::System => system_dark,
+        }
+    }
+
+    fn sync_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        GrooveTheme::set_dark(dark);
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    }
+
+    fn apply_plugin_theme(
+        &mut self,
+        theme: &plugin::PluginTheme,
+        system_dark: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        // The theme's own dark wins; without one, fall back to the mode so
+        // a previous plugin theme's dark does not stick around.
+        if let Some(dark) = theme.dark.or_else(|| self.resolved_dark(system_dark)) {
+            self.sync_dark(dark, cx);
+        }
         GrooveTheme::set_override(Some(theme::ThemeOverride {
             accent: theme.accent, accent_hover: theme.accent_hover,
             bg: theme.bg, surface: theme.surface,
@@ -679,9 +746,15 @@ impl Groove {
         self.config.plugin_theme = format!("{}:{}", theme.plugin_id, theme.name);
     }
 
-    fn clear_plugin_theme(&mut self) {
+    fn clear_plugin_theme(&mut self, system_dark: Option<bool>, cx: &mut Context<Self>) {
         GrooveTheme::set_override(None);
         self.config.plugin_theme.clear();
+        // Restore the mode's dark flag (a light plugin theme must not leave
+        // the built-in palette in light mode, or vice versa) and keep the
+        // gpui component theme in step.
+        if let Some(dark) = self.resolved_dark(system_dark) {
+            self.sync_dark(dark, cx);
+        }
     }
 
     /// Toggle the equalizer on/off and push the change live.
@@ -843,6 +916,8 @@ impl Groove {
                 self.playing = true;
                 self.notice = None;
                 self.scrobbled_for = None;
+                self.listened_secs = 0.0;
+                self.last_listen_tick = None;
                 self.plugin_event("track_changed");
                 self.plugin_lyrics(index, cx);
                 self.plugin_metadata(index, cx);
@@ -910,6 +985,9 @@ impl Groove {
             let result = smol::unblock(move || plugin::request_lyrics(&plugins, &enabled, &info)).await;
             if let Some((plugin_id, text)) = result {
                 let _ = this.update(cx, |this, cx| {
+                    if !this.config.plugins.enabled.contains(&plugin_id) {
+                        return; // disabled while the request was in flight
+                    }
                     if let Some(track) = this.library.tracks.get_mut(index) {
                         if track.lyrics_source.contains("无歌词") {
                             track.lyrics = library::parse_lrc(&text)
@@ -943,6 +1021,9 @@ impl Groove {
             let result = smol::unblock(move || plugin::request_metadata(&plugins, &enabled, &info)).await;
             if let Some((plugin_id, patch)) = result {
                 let _ = this.update(cx, |this, cx| {
+                    if !this.config.plugins.enabled.contains(&plugin_id) {
+                        return; // disabled while the request was in flight
+                    }
                     if let Some(track) = this.library.tracks.get_mut(index) {
                         let mut filled = false;
                         if track.artist.trim().is_empty() {
@@ -992,8 +1073,20 @@ impl Groove {
             }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.current == Some(index) {
-                    if let Some(np) = np { this.plugin_np_info = Some((index, np)); }
-                    if badge.is_some() { this.plugin_badge = badge; }
+                    let enabled = this.config.plugins.enabled.clone();
+                    // Unconditional assignment: a track with no badge/info
+                    // clears the previous track's, instead of leaving it
+                    // stuck on screen. Results from plugins disabled while
+                    // in flight are dropped the same way.
+                    if want_info {
+                        this.plugin_np_info = np
+                            .filter(|info| enabled.contains(&info.plugin_id))
+                            .map(|info| (index, info));
+                    }
+                    if want_badge {
+                        this.plugin_badge = badge
+                            .filter(|(id, _)| enabled.contains(id));
+                    }
                     cx.notify();
                 }
             });
@@ -1206,7 +1299,9 @@ impl Render for Groove {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // "跟随系统" really follows the OS appearance, checked per frame
         // (cheap) so toggling the OS theme restyles without a restart.
-        if self.config.mode == ThemeModeSetting::System {
+        // An active plugin theme owns the dark flag until it is cleared,
+        // otherwise this would override it back on the very next frame.
+        if self.config.mode == ThemeModeSetting::System && !GrooveTheme::has_override() {
             let dark = window.appearance() == WindowAppearance::Dark;
             if GrooveTheme::is_dark() != dark {
                 GrooveTheme::set_dark(dark);
@@ -2024,28 +2119,32 @@ impl Groove {
                         div()
                             .id("bar-title")
                             .w(px(220.))
+                            .min_w_0()
                             .v_flex()
                             .gap_1()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.current.is_some() { this.now_playing = true; cx.notify(); }
                             }))
-                            .child(div().flex().items_center().gap_2()
-                                .child(div().text_sm().font_medium().child(track.map(|t| t.display_title().to_string()).unwrap_or_else(|| "未在播放".into())))
+                            .child(div().flex().items_center().gap_2().min_w_0()
+                                .child(div().flex_1().min_w_0().truncate().text_sm().font_medium().child(track.map(|t| t.display_title().to_string()).unwrap_or_else(|| "未在播放".into())))
                                 .when(self.config.playback.show_quality_badges, |this| {
                                     this.when_some(track.and_then(|t| t.quality_badge()), |this, badge| {
-                                        this.child(div().px_1().rounded(px(2.)).border_1()
+                                        this.child(div().flex_shrink_0().px_1().rounded(px(2.)).border_1()
                                             .border_color(GrooveTheme::accent().alpha(0.6))
                                             .text_xs().text_color(GrooveTheme::accent())
                                             .child(badge))
                                     })
                                 }))
-                            .child(div().flex().items_center().gap_2()
-                                .when_some(self.plugin_badge.clone(), |this, badge| {
-                                    this.child(div().px_1().rounded(px(2.)).bg(GrooveTheme::accent().alpha(0.18))
-                                        .text_xs().text_color(GrooveTheme::accent()).child(badge))
+                            .child(div().flex().items_center().gap_2().min_w_0()
+                                .when_some(self.plugin_badge.clone(), |this, (_, badge)| {
+                                    // Display-truncated: a long badge must not
+                                    // push the artist name out of the column.
+                                    this.child(div().flex_shrink_0().px_1().rounded(px(2.)).bg(GrooveTheme::accent().alpha(0.18))
+                                        .text_xs().text_color(GrooveTheme::accent())
+                                        .child(truncate_chars(&badge, 12)))
                                 })
-                                .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child(
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(GrooveTheme::text_secondary()).child(
                                     self.notice.clone().unwrap_or_else(|| track.map(|t| t.display_artist().to_string()).unwrap_or_default()),
                                 ))),
                     )
@@ -2185,7 +2284,7 @@ impl Groove {
                 div().v_flex().items_center().gap_2()
                     .child(div().text_2xl().font_bold().child(title))
                     .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist))
-                    .child(self.np_plugin_info()),
+                    .child(self.np_plugin_info(true)),
             )
             .child(self.np_transport(cx, s))
     }
@@ -2224,7 +2323,7 @@ impl Groove {
                         div().v_flex().gap_1()
                             .child(div().text_3xl().font_bold().child(title))
                             .child(div().text_base().text_color(GrooveTheme::text_secondary()).child(artist))
-                            .child(self.np_plugin_info()),
+                            .child(self.np_plugin_info(false)),
                     )
                     .child(
                         div().flex_1().min_h(px(0.)).id("lyrics-scroll")
@@ -2246,23 +2345,30 @@ impl Groove {
     }
 
     /// Plugin-provided extra info under the artist (secondary, optional).
-    fn np_plugin_info(&self) -> impl IntoElement {
+    /// `centered` matches the centered layout; the lyrics layout keeps it
+    /// left-aligned with the title/artist above it.
+    fn np_plugin_info(&self, centered: bool) -> impl IntoElement {
         let info = if self.config.now_playing.show_plugin_info {
             self.plugin_np_info.as_ref()
                 .filter(|(idx, _)| Some(*idx) == self.current)
                 .map(|(_, info)| info.clone())
         } else { None };
         match info {
-            Some(info) => div().v_flex().items_center().gap_1()
+            Some(info) => div().v_flex().gap_1().max_w(px(560.))
+                .when(centered, |this| this.items_center())
                 .when(!info.text.is_empty(), |this| this.child(
-                    div().text_xs().text_color(GrooveTheme::text_dim()).child(info.text.clone())))
+                    div().max_w(px(560.)).text_xs().text_color(GrooveTheme::text_dim())
+                        .when(centered, |this| this.text_center())
+                        .child(info.text.clone())))
                 .when(!info.tags.is_empty(), |this| this.child(
-                    div().flex().gap_1().children(info.tags.iter().map(|tag| {
-                        div().px_1().rounded(px(2.)).border_1()
-                            .border_color(GrooveTheme::accent().alpha(0.6))
-                            .text_xs().text_color(GrooveTheme::accent())
-                            .child(tag.clone())
-                    }))))
+                    div().flex().flex_wrap().gap_1()
+                        .when(centered, |this| this.justify_center())
+                        .children(info.tags.iter().map(|tag| {
+                            div().px_1().rounded(px(2.)).border_1()
+                                .border_color(GrooveTheme::accent().alpha(0.6))
+                                .text_xs().text_color(GrooveTheme::accent())
+                                .child(tag.clone())
+                        }))))
                 .into_any_element(),
             None => div().into_any_element(),
         }
@@ -2544,18 +2650,19 @@ impl Groove {
         let appearance = setting_group("外观 / Appearance", div().v_flex().gap_2()
             .child(setting_row("模式 Mode", "浅色 / 深色 / 跟随系统", div().flex().gap_2()
                 .child(choice_chip("mode-light", ThemeModeSetting::Light.label(), self.config.mode == ThemeModeSetting::Light, cx.listener(|this, _, _, cx| {
-                    this.config.mode = ThemeModeSetting::Light; GrooveTheme::set_dark(false);
-                    Theme::change(ThemeMode::Light, None, cx); this.save_config(); cx.notify();
+                    this.config.mode = ThemeModeSetting::Light;
+                    this.clear_plugin_theme(None, cx);
+                    this.save_config(); cx.notify();
                 })))
                 .child(choice_chip("mode-dark", ThemeModeSetting::Dark.label(), self.config.mode == ThemeModeSetting::Dark, cx.listener(|this, _, _, cx| {
-                    this.config.mode = ThemeModeSetting::Dark; GrooveTheme::set_dark(true);
-                    Theme::change(ThemeMode::Dark, None, cx); this.save_config(); cx.notify();
+                    this.config.mode = ThemeModeSetting::Dark;
+                    this.clear_plugin_theme(None, cx);
+                    this.save_config(); cx.notify();
                 })))
                 .child(choice_chip("mode-system", ThemeModeSetting::System.label(), self.config.mode == ThemeModeSetting::System, cx.listener(|this, _, window, cx| {
                     this.config.mode = ThemeModeSetting::System;
                     let dark = window.appearance() == WindowAppearance::Dark;
-                    GrooveTheme::set_dark(dark);
-                    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+                    this.clear_plugin_theme(Some(dark), cx);
                     this.save_config(); cx.notify();
                 })))
             ))
@@ -2568,8 +2675,11 @@ impl Groove {
                             .flex().items_center().justify_center().rounded_full().bg(swatch)
                             .cursor_pointer().border_2()
                             .border_color(if active { GrooveTheme::text() } else { GrooveTheme::border() })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                GrooveTheme::set_accent(i); this.clear_plugin_theme(); this.save_config(); cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                GrooveTheme::set_accent(i);
+                                let dark = window.appearance() == WindowAppearance::Dark;
+                                this.clear_plugin_theme(Some(dark), cx);
+                                this.save_config(); cx.notify();
                             }))
                             .when(active, |this| this.child(ico(IconName::Check, 15., GrooveTheme::on_accent()))))
                         .child(div().text_xs().text_color(if active { GrooveTheme::text() } else { GrooveTheme::text_dim() }).child(name.to_string()))
@@ -2581,9 +2691,10 @@ impl Groove {
                         .children(self.plugin_themes.iter().enumerate().map(|(i, theme)| {
                             let theme = theme.clone();
                             let active = cfg.plugin_theme == format!("{}:{}", theme.plugin_id, theme.name);
-                            choice_chip(format!("theme-plugin-{i}"), theme.name.clone(), active,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_plugin_theme(&theme);
+                            choice_chip(format!("theme-plugin-{i}"), truncate_chars(&theme.name, 16), active,
+                                cx.listener(move |this, _, window, cx| {
+                                    let dark = window.appearance() == WindowAppearance::Dark;
+                                    this.apply_plugin_theme(&theme, Some(dark), cx);
                                     this.save_config();
                                     cx.notify();
                                 }))
@@ -2695,7 +2806,13 @@ impl Groove {
                 this.config.now_playing.show_lyrics = !this.config.now_playing.show_lyrics; this.save_config(); cx.notify();
             }))))
             .child(setting_row("插件附加信息", "正在播放页艺术家下方显示插件提供的文本/标签", toggle_chip("np-plugin-info", cfg.now_playing.show_plugin_info, cx.listener(|this, _, _, cx| {
-                this.config.now_playing.show_plugin_info = !this.config.now_playing.show_plugin_info; this.save_config(); cx.notify();
+                this.config.now_playing.show_plugin_info = !this.config.now_playing.show_plugin_info;
+                if this.config.now_playing.show_plugin_info {
+                    if let Some(index) = this.current {
+                        this.plugin_ui_info(index, cx);
+                    }
+                }
+                this.save_config(); cx.notify();
             }))))
             .child(setting_row("侧边栏", "收起后获得更大的浏览空间", div().flex().gap_2()
                 .child(choice_chip("sidebar-open", "展开", !self.sidebar_collapsed, cx.listener(|this, _, _, cx| {
@@ -2758,8 +2875,9 @@ impl Groove {
                     div().flex().gap_2().flex_wrap()
                         .children(self.plugin_eq_presets.iter().enumerate().map(|(i, preset)| {
                             let preset = preset.clone();
-                            let active = cfg.equalizer.preset == format!("插件:{}", preset.name);
-                            choice_chip(format!("eq-plugin-{i}"), preset.name.clone(), active,
+                            let active = cfg.equalizer.preset
+                                == format!("插件:{}:{}", preset.plugin_id, preset.name);
+                            choice_chip(format!("eq-plugin-{i}"), truncate_chars(&preset.name, 16), active,
                                 cx.listener(move |this, _, window, cx| {
                                     this.apply_plugin_eq_preset(&preset, window, cx);
                                 }))
@@ -2811,6 +2929,9 @@ impl Groove {
             .child(debug_row("日志", format!("{} · {}",
                 std::env::temp_dir().join("groove-rs-startup.log").display(),
                 std::env::temp_dir().join("groove-rs-crash.log").display())))
+            .child(debug_row("插件最近失败", plugin::last_failure()
+                .map(|f| format!("{f}（详见 {}）", plugin::failure_log_path().display()))
+                .unwrap_or_else(|| "无".into())))
         );
 
         let plugins = setting_group("插件 / Plugins", div().v_flex().gap_2()
@@ -2826,21 +2947,31 @@ impl Groove {
                         &format!("{} {}", plug.manifest.name, plug.manifest.version),
                         &format!("{} · {}{}", plug.manifest.capability_labels(), plug.manifest.author,
                             if plug.manifest.description.is_empty() { String::new() } else { format!(" · {}", plug.manifest.description) }),
-                        toggle_chip(&format!("plugin-{id}"), enabled, cx.listener(move |this, _, _, cx| {
+                        toggle_chip(&format!("plugin-{id}"), enabled, cx.listener(move |this, _, window, cx| {
                             let on = !this.config.plugins.enabled.contains(&id);
                             plugin::set_enabled(&mut this.config.plugins.enabled, &id, on);
                             if !on {
                                 this.plugin_eq_presets.retain(|p| p.plugin_id != id);
                                 this.plugin_themes.retain(|t| t.plugin_id != id);
                                 if this.config.plugin_theme.starts_with(&format!("{id}:")) {
-                                    this.clear_plugin_theme();
+                                    let dark = window.appearance() == WindowAppearance::Dark;
+                                    this.clear_plugin_theme(Some(dark), cx);
                                 }
                                 if this.plugin_np_info.as_ref().map(|(_, i)| i.plugin_id == id).unwrap_or(false) {
                                     this.plugin_np_info = None;
                                 }
+                                if this.plugin_badge.as_ref().map(|(bid, _)| bid == &id).unwrap_or(false) {
+                                    this.plugin_badge = None;
+                                }
                             }
                             this.save_config();
                             this.refresh_plugin_eq_presets(cx);
+                            // Badge / now-playing info for the track already
+                            // playing: fetch on enable (and re-fetch on
+                            // disable so another plugin can take over).
+                            if let Some(index) = this.current {
+                                this.plugin_ui_info(index, cx);
+                            }
                             cx.notify();
                         })),
                     ).into_any_element()
@@ -2865,6 +2996,17 @@ impl Groove {
             .child(debug)
             .child(plugins)
             .into_any_element()
+    }
+}
+
+/// Truncate to at most `max` chars for display, with an ellipsis.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
     }
 }
 
