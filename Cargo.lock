@@ -3118,19 +3118,21 @@ dependencies = [
 
 [[package]]
 name = "groove-rs"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "encoding_rs",
  "gpui-kit",
  "image",
  "lofty",
+ "raw-window-handle",
  "rodio",
  "serde",
  "serde_json",
  "smol",
  "tracing",
  "walkdir",
+ "windows 0.61.3",
 ]
 
 [[package]]

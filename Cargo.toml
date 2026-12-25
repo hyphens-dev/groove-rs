@@ -1,6 +1,6 @@
 [package]
 name = "groove-rs"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "A Groove Music-inspired desktop music player built with GPUI Kit"
 
@@ -19,6 +19,12 @@ smol = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
+
+# SMTC media keys (Windows only). `windows` is already in the tree via
+# GPUI; pin the same major line so no second copy is built.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Media", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
+raw-window-handle = "0.6"
 
 [patch.crates-io]
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }

@@ -8,6 +8,7 @@ mod audio;
 mod config;
 mod eq;
 mod library;
+mod media_keys;
 mod model;
 mod plugin;
 mod theme;
@@ -292,6 +293,12 @@ struct Groove {
     plugin_np_info: Option<(usize, plugin::NowPlayingInfo)>,
     /// (plugin_id, text) so disabling that plugin clears exactly its badge.
     plugin_badge: Option<(String, String)>,
+    /// System media keys (Windows SMTC); no-op elsewhere.
+    media_keys: media_keys::MediaKeys,
+    /// Virtualized-list scroll handles (song table / queue / album page).
+    song_list_scroll: UniformListScrollHandle,
+    queue_scroll: UniformListScrollHandle,
+    album_list_scroll: UniformListScrollHandle,
     search_state: Entity<InputState>,
     progress_state: Entity<SliderState>,
     volume_state: Entity<SliderState>,
@@ -468,6 +475,13 @@ impl Groove {
                 let alive = this
                     .update(cx, |this, cx| {
                         let mut dirty = false;
+                        // System media keys: apply on the UI thread, then
+                        // push state back to the OS (deduped inside).
+                        for cmd in this.media_keys.poll() {
+                            this.apply_media_command(cmd, cx);
+                            dirty = true;
+                        }
+                        this.sync_media_keys();
                         // Flush throttled config saves even while paused.
                         if this.save_pending
                             && this.last_save.map(|t| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true)
@@ -597,8 +611,36 @@ impl Groove {
                 }).detach();
             }
         }
+        let hwnd = {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                match window.window_handle() {
+                    Ok(handle) => match handle.as_raw() {
+                        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &window;
+                None
+            }
+        };
+        let (media_keys, media_keys_error) = media_keys::MediaKeys::new(hwnd);
+        if let Some(e) = media_keys_error {
+            log_startup(&e);
+        } else {
+            log_startup("media keys ready");
+        }
         Self {
             library, audio,
+            media_keys,
+            song_list_scroll: UniformListScrollHandle::new(),
+            queue_scroll: UniformListScrollHandle::new(),
+            album_list_scroll: UniformListScrollHandle::new(),
             current: None, playing: false, position: Duration::ZERO,
             volume: if remember { config.playback.volume } else { 0.7 },
             nav: NavItem::Home, query: String::new(), now_playing: false,
@@ -1123,6 +1165,46 @@ impl Groove {
         cx.notify();
     }
 
+    /// Apply a system media-key command. Play/Pause are state-checked so
+    /// an OS flyout press never double-toggles against the in-app state.
+    fn apply_media_command(&mut self, cmd: media_keys::MediaCommand, cx: &mut Context<Self>) {
+        use media_keys::MediaCommand::*;
+        match cmd {
+            Play => { if !self.playing { self.toggle_play(cx); } }
+            Pause => { if self.playing { self.toggle_play(cx); } }
+            Toggle => self.toggle_play(cx),
+            Next => self.advance(false, cx),
+            Previous => self.back(cx),
+            Stop => {
+                if self.playing {
+                    if let Some(a) = &self.audio { a.pause(); }
+                    self.playing = false;
+                    self.plugin_event("paused");
+                }
+                self.position = Duration::ZERO;
+                if self.loaded {
+                    if let Some(a) = &self.audio { a.seek(Duration::ZERO); }
+                }
+                self.save_config();
+                cx.notify();
+            }
+        }
+        self.sync_media_keys();
+    }
+
+    /// Push current track/state to the OS media controls (SMTC).
+    fn sync_media_keys(&mut self) {
+        let track = self.current.and_then(|i| self.library.tracks.get(i));
+        self.media_keys.update(media_keys::MediaState {
+            has_track: track.is_some(),
+            playing: self.playing,
+            title: track.map(|t| t.display_title().to_string()).unwrap_or_default(),
+            artist: track.map(|t| t.display_artist().to_string()).unwrap_or_default(),
+            album: track.map(|t| t.display_album().to_string()).unwrap_or_default(),
+            cover: track.and_then(|t| t.cover.clone()),
+        });
+    }
+
     /// Queue to navigate within: the adopted queue when it contains the
     /// current track, otherwise every track in the library.
     fn nav_ids(&self) -> Vec<usize> {
@@ -1199,6 +1281,19 @@ impl Groove {
         let pos = self.current.and_then(|id| ids.iter().position(|i| *i == id)).unwrap_or(0);
         let prev = if pos == 0 { ids.len() - 1 } else { pos - 1 };
         self.play_at(ids[prev], cx);
+    }
+
+    /// Toggle the queue drawer; opening scrolls the current track into
+    /// view (the list is virtualized, so this is a deferred scroll).
+    fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue_open = !self.queue_open;
+        if self.queue_open {
+            self.eq_open = false;
+            if let Some(pos) = self.current.and_then(|id| self.nav_ids().iter().position(|i| *i == id)) {
+                self.queue_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+            }
+        }
+        cx.notify();
     }
 
     fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
@@ -1374,7 +1469,7 @@ impl Render for Groove {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| { this.sidebar_collapsed = !this.sidebar_collapsed; cx.notify(); }))
             .on_action(cx.listener(|this, _: &ToggleShuffle, _, cx| { this.toggle_shuffle(cx); }))
             .on_action(cx.listener(|this, _: &CycleRepeat, _, cx| this.cycle_repeat(cx)))
-            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| { this.queue_open = !this.queue_open; if this.queue_open { this.eq_open = false; } cx.notify(); }))
+            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| this.toggle_queue(cx)))
             .on_action(cx.listener(|this, _: &ToggleMini, window, cx| this.toggle_mini(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleMiniStyle, window, cx| this.toggle_mini_style(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleNPLayout, _, cx| {
@@ -1612,8 +1707,7 @@ impl Groove {
         let year_text = album.year.map(|y| y.to_string()).unwrap_or_default();
         let first_track = ids.first().copied();
 
-        div().flex_1().min_w_0().h_full().id("album-scroll")
-            .overflow_scrollbar().v_flex().pb_8()
+        div().flex_1().min_w_0().h_full().v_flex().pb_4()
             // Cover-tinted header.
             .child(
                 div().relative().w_full().h(px(250.)).flex_shrink_0()
@@ -1676,10 +1770,10 @@ impl Groove {
                     ),
             )
             .child(
-                div().px_8().pt_4().v_flex()
+                div().px_8().pt_4().v_flex().flex_1().min_h(px(0.))
                     // Column header.
                     .child(
-                        div().h(px(32.)).flex().items_center().gap_4().px_3()
+                        div().h(px(32.)).flex_shrink_0().flex().items_center().gap_4().px_3()
                             .border_b_1().border_color(GrooveTheme::border())
                             .child(div().w(px(28.)).text_xs().text_color(GrooveTheme::text_dim()).child("#"))
                             .child(div().w(px(36.)))
@@ -1688,31 +1782,131 @@ impl Groove {
                             .when(cfg.show_year_column, |this| this.child(div().w(px(60.)).text_xs().text_color(GrooveTheme::text_dim()).child("年份")))
                             .child(div().w(px(56.)).text_xs().text_right().text_color(GrooveTheme::text_dim()).child("时长")),
                     )
-                    .children(ids.iter().enumerate().map(|(row, id)| {
-                        let t = &self.library.tracks[*id];
-                        let active = self.current == Some(*id);
-                        let tid = *id;
-                        div().id(format!("album-song-{}", tid))
-                            .h(px(cfg.song_row_height)).flex().items_center().gap_4().px_3()
-                            .rounded(px(3.))
-                            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel().alpha(0.0) })
-                            .cursor_pointer()
-                            .on_click(cx.listener({
-                                let ids = ids.clone();
-                                move |this, _, _, cx| this.play_at_in(tid, ids.clone(), cx)
-                            }))
-                            .child(div().w(px(28.)).text_xs().text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
-                                .child(if active && self.playing { "▶".into() } else { format!("{}", row + 1) }))
-                            .when(cfg.show_cover_in_rows, |this| this.child(
-                                div().w(px(36.)).h(px(36.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
-                                    .when_some(t.cover.clone(), |this, p| this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover)))))
-                            .child(div().flex_1().min_w_0().text_sm().child(t.display_title().to_string()))
-                            .when(cfg.show_album_column, |this| this.child(div().w(px(180.)).text_xs().text_color(GrooveTheme::text_secondary()).child(t.display_album().to_string())))
-                            .when(cfg.show_year_column, |this| this.child(div().w(px(60.)).text_xs().text_color(GrooveTheme::text_dim()).child(t.year.map(|y| y.to_string()).unwrap_or_default())))
-                            .child(div().w(px(56.)).text_xs().text_right().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
-                    })),
+                    .child({
+                        let ids_rc = std::rc::Rc::new(ids.clone());
+                        let entity = cx.entity();
+                        let count = ids_rc.len();
+                        uniform_list("album-song-list", count, {
+                            let ids_rc = ids_rc.clone();
+                            let entity = entity.clone();
+                            move |range, _window, app| {
+                                let this = entity.read(app);
+                                range
+                                    .filter_map(|row| ids_rc.get(row).map(|tid| this.album_row(row, *tid, &ids_rc, &entity)))
+                                    .collect()
+                            }
+                        })
+                        .flex_1()
+                        .min_h(px(0.))
+                        .track_scroll(&self.album_list_scroll)
+                    }),
             )
             .into_any_element()
+    }
+
+
+    /// One song-table row. Shared by the virtualized library list; only
+    /// visible rows are built each frame.
+    fn song_row(&self, row: usize, tid: usize, ids: &std::rc::Rc<Vec<usize>>, entity: &Entity<Self>) -> Stateful<Div> {
+        let cfg = &self.config.library;
+        let t = &self.library.tracks[tid];
+        let active = self.current == Some(tid);
+        let entity = entity.clone();
+        let ids = ids.clone();
+        div().id(format!("song-{}", tid)).h(px(cfg.song_row_height)).flex().items_center()
+            .gap_4().px_3().rounded(px(4.))
+            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel().alpha(0.0) })
+            .cursor_pointer()
+            .on_click(move |_, _, app| {
+                let ids = (*ids).clone();
+                entity.update(app, |this, cx| this.play_at_in(tid, ids, cx));
+            })
+            .child(div().w(px(24.)).text_xs()
+                .text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
+                .child(if active && self.playing { "▶".into() } else { format!("{}", row + 1) }))
+            .when(cfg.show_cover_in_rows, |this| this.child(
+                div().w(px(36.)).h(px(36.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
+                    .when_some(t.cover.clone(), |this, p| this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover)))))
+            .child(div().w(px(240.)).flex().items_center().gap_2().min_w_0()
+                .child(div().text_sm().child(t.display_title().to_string()))
+                .when(self.config.playback.show_quality_badges, |this| {
+                    this.when_some(t.quality_badge(), |this, badge| {
+                        this.child(div().px_1().rounded(px(2.)).border_1()
+                            .border_color(GrooveTheme::accent().alpha(0.6))
+                            .text_xs().text_color(GrooveTheme::accent())
+                            .child(badge))
+                    })
+                }))
+            .child(div().w(px(160.)).text_xs().text_color(GrooveTheme::text_secondary()).child(t.display_artist().to_string()))
+            .when(cfg.show_album_column, |this| this.child(div().flex_1().text_xs().text_color(GrooveTheme::text_dim()).child(t.display_album().to_string())))
+            .when(cfg.show_year_column, |this| this.child(div().w(px(50.)).text_xs().text_color(GrooveTheme::text_dim()).child(t.year.map(|y| y.to_string()).unwrap_or_default())))
+            .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
+    }
+
+    /// One queue-drawer row (virtualized).
+    fn queue_row(&self, row: usize, tid: usize, ids: &std::rc::Rc<Vec<usize>>, entity: &Entity<Self>) -> Stateful<Div> {
+        let t = &self.library.tracks[tid];
+        let active = self.current == Some(tid);
+        let entity = entity.clone();
+        let ids = ids.clone();
+        div()
+            .id(format!("queue-{}", tid))
+            .h(px(54.))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .rounded(px(4.))
+            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel_solid() })
+            .cursor_pointer()
+            .on_click(move |_, _, app| {
+                let ids = (*ids).clone();
+                entity.update(app, |this, cx| this.play_at_in(tid, ids, cx));
+            })
+            .child(
+                div().w(px(18.)).text_xs()
+                    .text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
+                    .child(if active && self.playing { "▶".to_string() } else { format!("{}", row + 1) }),
+            )
+            .child(
+                div().w(px(40.)).h(px(40.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
+                    .when_some(t.cover.clone(), |this, p| {
+                        this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover))
+                    }),
+            )
+            .child(
+                div().flex_1().min_w_0().v_flex().gap_1()
+                    .child(div().text_sm().child(t.display_title().to_string()))
+                    .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.display_artist().to_string())),
+            )
+            .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
+    }
+
+    /// One album-detail row (virtualized).
+    fn album_row(&self, row: usize, tid: usize, ids: &std::rc::Rc<Vec<usize>>, entity: &Entity<Self>) -> Stateful<Div> {
+        let cfg = &self.config.library;
+        let t = &self.library.tracks[tid];
+        let active = self.current == Some(tid);
+        let entity = entity.clone();
+        let ids = ids.clone();
+        div().id(format!("album-song-{}", tid))
+            .h(px(cfg.song_row_height)).flex().items_center().gap_4().px_3()
+            .rounded(px(3.))
+            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel().alpha(0.0) })
+            .cursor_pointer()
+            .on_click(move |_, _, app| {
+                let ids = (*ids).clone();
+                entity.update(app, |this, cx| this.play_at_in(tid, ids, cx));
+            })
+            .child(div().w(px(28.)).text_xs().text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
+                .child(if active && self.playing { "▶".into() } else { format!("{}", row + 1) }))
+            .when(cfg.show_cover_in_rows, |this| this.child(
+                div().w(px(36.)).h(px(36.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
+                    .when_some(t.cover.clone(), |this, p| this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover)))))
+            .child(div().flex_1().min_w_0().text_sm().child(t.display_title().to_string()))
+            .when(cfg.show_album_column, |this| this.child(div().w(px(180.)).text_xs().text_color(GrooveTheme::text_secondary()).child(t.display_album().to_string())))
+            .when(cfg.show_year_column, |this| this.child(div().w(px(60.)).text_xs().text_color(GrooveTheme::text_dim()).child(t.year.map(|y| y.to_string()).unwrap_or_default())))
+            .child(div().w(px(56.)).text_xs().text_right().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
     }
 
     fn library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1726,15 +1920,23 @@ impl Groove {
             }).collect()
         };
 
+        // The song table is virtualized with its own scroll region, so
+        // the page itself no longer scrolls: hero + album grid live in a
+        // capped scroll area above it (full height when the song list is
+        // hidden). Rendering 10k rows every poll tick used to stutter.
         let mut root = div()
             .flex_1()
             .min_w_0()
             .h_full()
+            .v_flex()
+            .px_8()
+            .pb_4();
+        let mut top = div()
             .id("groove-main-scroll")
             .overflow_scrollbar()
             .v_flex()
-            .px_8()
-            .pb_8();
+            .when(cfg.show_song_list, |this| this.max_h(px(430.)).flex_shrink_0())
+            .when(!cfg.show_song_list, |this| this.flex_1().min_h(px(0.)));
 
         if self.library.tracks.is_empty() {
             if self.scanning {
@@ -1757,7 +1959,7 @@ impl Groove {
 
         // Hero header with cover-tinted gradient.
         if cfg.show_hero {
-            root = root.child(
+            top = top.child(
                 div().h(px(230.)).w_full().flex_shrink_0().rounded(px(8.))
                     .overflow_hidden().relative().bg(GrooveTheme::surface())
                     .when(cfg.cover_tinted_header, |this| {
@@ -1778,7 +1980,7 @@ impl Groove {
 
         // Album grid.
         if cfg.show_album_grid {
-            root = root.child(section_title("专辑")).child(
+            top = top.child(section_title("专辑")).child(
                 div().flex().flex_wrap().gap_5().py_4()
                     .children(albums.iter().map(|album| {
                         let cover = album.cover.clone();
@@ -1798,47 +2000,26 @@ impl Groove {
             );
         }
 
-        // Song table.
+        root = root.child(top);
+        // Song table (virtualized: only visible rows are built).
         if cfg.show_song_list {
-            let row_h = cfg.song_row_height;
-            let show_cover = cfg.show_cover_in_rows;
-            let show_album_col = cfg.show_album_column;
-            let show_year_col = cfg.show_year_column;
-            let queue_for_rows = ids.clone();
+            let ids_rc = std::rc::Rc::new(ids.clone());
+            let entity = cx.entity();
+            let count = ids_rc.len();
             root = root.child(section_title("歌曲")).child(
-                div().v_flex().py_2().children(ids.iter().enumerate().map(|(row, id)| {
-                    let t = &self.library.tracks[*id];
-                    let active = self.current == Some(*id);
-                    let tid = *id;
-                    div().id(format!("song-{}", tid)).h(px(row_h)).flex().items_center()
-                        .gap_4().px_3().rounded(px(4.))
-                        .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel().alpha(0.0) })
-                        .cursor_pointer()
-                        .on_click(cx.listener({
-                            let ids = queue_for_rows.clone();
-                            move |this, _, _, cx| this.play_at_in(tid, ids.clone(), cx)
-                        }))
-                        .child(div().w(px(24.)).text_xs()
-                            .text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
-                            .child(if active && self.playing { "▶".into() } else { format!("{}", row + 1) }))
-                        .when(show_cover, |this| this.child(
-                            div().w(px(36.)).h(px(36.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
-                                .when_some(t.cover.clone(), |this, p| this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover)))))
-                        .child(div().w(px(240.)).flex().items_center().gap_2().min_w_0()
-                            .child(div().text_sm().child(t.display_title().to_string()))
-                            .when(self.config.playback.show_quality_badges, |this| {
-                                this.when_some(t.quality_badge(), |this, badge| {
-                                    this.child(div().px_1().rounded(px(2.)).border_1()
-                                        .border_color(GrooveTheme::accent().alpha(0.6))
-                                        .text_xs().text_color(GrooveTheme::accent())
-                                        .child(badge))
-                                })
-                            }))
-                        .child(div().w(px(160.)).text_xs().text_color(GrooveTheme::text_secondary()).child(t.display_artist().to_string()))
-                        .when(show_album_col, |this| this.child(div().flex_1().text_xs().text_color(GrooveTheme::text_dim()).child(t.display_album().to_string())))
-                        .when(show_year_col, |this| this.child(div().w(px(50.)).text_xs().text_color(GrooveTheme::text_dim()).child(t.year.map(|y| y.to_string()).unwrap_or_default())))
-                        .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
-                })),
+                uniform_list("song-list", count, {
+                    let ids_rc = ids_rc.clone();
+                    let entity = entity.clone();
+                    move |range, _window, app| {
+                        let this = entity.read(app);
+                        range
+                            .filter_map(|row| ids_rc.get(row).map(|tid| this.song_row(row, *tid, &ids_rc, &entity)))
+                            .collect()
+                    }
+                })
+                .flex_1()
+                .min_h(px(0.))
+                .track_scroll(&self.song_list_scroll),
             );
         }
         root
@@ -2036,52 +2217,26 @@ impl Groove {
                         cx.notify();
                     }))),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .id("queue-scroll")
-                    .overflow_scrollbar()
-                    .v_flex()
-                    .px_2()
-                    .pb_4()
-                    .children(ids.iter().enumerate().map(|(row, id)| {
-                        let id = *id;
-                        let t = &self.library.tracks[id];
-                        let active = self.current == Some(id);
-                        div()
-                            .id(format!("queue-{}", id))
-                            .h(px(54.))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .rounded(px(4.))
-                            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel_solid() })
-                            .cursor_pointer()
-                            .on_click(cx.listener({
-                                let ids = ids.clone();
-                                move |this, _, _, cx| this.play_at_in(id, ids.clone(), cx)
-                            }))
-                            .child(
-                                div().w(px(18.)).text_xs()
-                                    .text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
-                                    .child(if active && self.playing { "▶".to_string() } else { format!("{}", row + 1) }),
-                            )
-                            .child(
-                                div().w(px(40.)).h(px(40.)).rounded(px(3.)).overflow_hidden().bg(GrooveTheme::surface())
-                                    .when_some(t.cover.clone(), |this, p| {
-                                        this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover))
-                                    }),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().v_flex().gap_1()
-                                    .child(div().text_sm().child(t.display_title().to_string()))
-                                    .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.display_artist().to_string())),
-                            )
-                            .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
-                    })),
-            )
+            .child({
+                let ids_rc = std::rc::Rc::new(ids.clone());
+                let entity = cx.entity();
+                let count = ids_rc.len();
+                uniform_list("queue-list", count, {
+                    let ids_rc = ids_rc.clone();
+                    let entity = entity.clone();
+                    move |range, _window, app| {
+                        let this = entity.read(app);
+                        range
+                            .filter_map(|row| ids_rc.get(row).map(|tid| this.queue_row(row, *tid, &ids_rc, &entity)))
+                            .collect()
+                    }
+                })
+                .flex_1()
+                .min_h(px(0.))
+                .px_2()
+                .pb_4()
+                .track_scroll(&self.queue_scroll)
+            })
     }
 
     fn player_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2166,9 +2321,7 @@ impl Groove {
                         })))
                     .when(self.config.show_queue, |this| this.child(
                         ibtn("queue", IconName::ListMusic, cx.listener(|this, _, _, cx| {
-                            this.queue_open = !this.queue_open;
-                            if this.queue_open { this.eq_open = false; }
-                            cx.notify();
+                            this.toggle_queue(cx);
                         })),
                     ))
                     .child(ibtn("now-playing", IconName::Maximize2, cx.listener(|this, _, _, cx| {
@@ -2236,9 +2389,7 @@ impl Groove {
                             })))
                             .when(self.config.now_playing.show_queue_button, |this| this.child(
                                 ibtn("np-queue", IconName::ListMusic, cx.listener(|this, _, _, cx| {
-                                    this.queue_open = !this.queue_open;
-                                    if this.queue_open { this.eq_open = false; }
-                                    cx.notify();
+                                    this.toggle_queue(cx);
                                 })),
                             ))
                             .child(ibtn("np-mini", IconName::PanelBottom, cx.listener(|this, _, window, cx| {
