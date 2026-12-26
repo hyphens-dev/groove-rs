@@ -3,6 +3,9 @@
 # 不再靠 Linux 交叉编译猜 Windows 能不能跑。
 name: Windows 构建与测试
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main]
@@ -64,3 +67,42 @@ jobs:
           name: groove-rs-windows
           path: target/release/groove-rs.exe
           if-no-files-found: error
+
+      - name: 生成 README 截图
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+          $p = Start-Process -FilePath "target/release/groove-rs.exe" `
+            -ArgumentList "--screenshots", "screenshots" -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            Write-Host "截图超时，强杀进程"
+            $p.Kill()
+          }
+          Get-ChildItem screenshots
+          $log = Join-Path $env:TEMP "groove-rs-startup.log"
+          if (Test-Path $log) { Get-Content $log -Tail 40 }
+
+      - name: 上传截图 artifact（备选留档）
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: groove-rs-screenshots
+          path: screenshots/*.png
+          if-no-files-found: ignore
+
+      - name: 提交截图回仓库
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add screenshots/*.png
+          $changed = git status --porcelain -- screenshots
+          if ($changed) {
+            git commit -m "docs: 自动更新 README 截图 [skip ci]"
+            git push
+          } else {
+            Write-Host "截图无变化，不提交"
+          }
+
