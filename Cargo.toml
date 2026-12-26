@@ -1,11 +1,16 @@
 [package]
 name = "groove-rs"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "A Groove Music-inspired desktop music player built with GPUI Kit"
 
 [dependencies]
 gpui-kit = "0.12"
+# Direct deps only to enable `test-support`, which exposes GPUI's offscreen
+# Window::render_to_image used by CI screenshot mode (--screenshots).
+# Same crates gpui-kit already pulls in; feature unification does the rest.
+gpui = { package = "gpui-pre", version = "0.3.15", features = ["test-support"] }
+gpui_platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["test-support"] }
 # Explicit features: default rodio has no raw-AAC/ALAC/AIFF decoding, yet the
 # scanner lists .aac/.m4a — ALAC-in-M4A and ADTS AAC used to fail silently.
 # Opus has no symphonia codec at all, so it is not scanned (see library.rs).

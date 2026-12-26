@@ -4,6 +4,26 @@
 
 这是可行性评估的落地产物：不是静态原型，而是能扫描音乐库、读取 ID3/FLAC 元数据、提取专辑封面、播放/暂停/切歌/拖动进度/调节音量、搜索、折叠侧栏、进入"正在播放"全屏页的完整应用。
 
+## 界面预览
+
+> 截图由 CI 在 Windows 上自动生成（`groove-rs.exe --screenshots screenshots`，内置演示曲库），界面改动后随构建更新。
+
+| 主视图 | 正在播放 |
+| --- | --- |
+| ![主视图](screenshots/main.png) | ![正在播放](screenshots/now-playing.png) |
+
+| 歌词 | 专辑详情 |
+| --- | --- |
+| ![歌词](screenshots/lyrics.png) | ![专辑详情](screenshots/album.png) |
+
+| 播放队列 | 均衡器 |
+| --- | --- |
+| ![播放队列](screenshots/queue.png) | ![均衡器](screenshots/equalizer.png) |
+
+| 设置 | 迷你播放器 |
+| --- | --- |
+| ![设置](screenshots/settings.png) | ![迷你播放器](screenshots/mini.png) |
+
 ## 运行
 
 ```bash

@@ -11,6 +11,7 @@ mod library;
 mod media_keys;
 mod model;
 mod plugin;
+mod screenshot;
 mod theme;
 
 use audio::AudioEngine;
@@ -58,11 +59,20 @@ const MINI_H: f32 = 148.;
 fn main() {
     install_crash_handler();
     log_startup("== app start ==");
-    let dirs: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
+    let screenshot_dir = screenshot::parse_args(std::env::args().skip(1));
+    if let Some(dir) = &screenshot_dir {
+        log_startup(&format!("screenshot mode: output dir {dir:?}"));
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let dirs: Vec<PathBuf> = if screenshot_dir.is_some() {
+        Vec::new()
+    } else {
+        std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect()
+    };
     log_startup(&format!("music dirs: {dirs:?}"));
 
     gpui_kit::application()
@@ -125,7 +135,7 @@ fn main() {
 
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Groove 音乐");
-                cx.new(|cx| Groove::new(window, cx, dirs.clone()))
+                cx.new(|cx| Groove::new(window, cx, dirs.clone(), screenshot_dir.clone()))
             }) {
                 Ok(_) => { log_startup("main window opened OK"); }
                 Err(e) => {
@@ -299,6 +309,8 @@ struct Groove {
     song_list_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
     album_list_scroll: UniformListScrollHandle,
+    /// Screenshot mode output dir (CI); None in normal runs.
+    screenshot_dir: Option<PathBuf>,
     search_state: Entity<InputState>,
     progress_state: Entity<SliderState>,
     volume_state: Entity<SliderState>,
@@ -306,7 +318,7 @@ struct Groove {
 }
 
 impl Groove {
-    fn new(window: &mut Window, cx: &mut Context<Self>, mut dirs: Vec<PathBuf>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, mut dirs: Vec<PathBuf>, screenshot_dir: Option<PathBuf>) -> Self {
         // Cross-platform home: Windows has no `HOME`, so fall back to `USERPROFILE`.
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -314,7 +326,8 @@ impl Groove {
             .map(PathBuf::from);
         // Load persisted settings first: remembered music folders and
         // playback state come from here.
-        let config = Config::load();
+        let screenshot_mode = screenshot_dir.is_some();
+        let config = if screenshot_mode { Config::default() } else { Config::load() };
         if dirs.is_empty() {
             dirs = config
                 .playback
@@ -337,8 +350,8 @@ impl Groove {
         log_startup(&format!("scanning library dirs={dirs:?} cache={cache:?}"));
         // Scan on a background thread: a large library used to block the
         // first frame for as long as metadata/cover extraction took.
-        let library = Library { tracks: vec![], albums: vec![] };
-        {
+        let library = if screenshot_mode { screenshot::demo_library() } else { Library { tracks: vec![], albums: vec![] } };
+        if !screenshot_mode {
             let scan_dirs = dirs.clone();
             let restore_path = if config.playback.remember_playback
                 && !config.playback.last_track_path.is_empty()
@@ -368,7 +381,7 @@ impl Groove {
         };
         let eq = eq::EqController::new(eq_snapshot);
         log_startup("initialising audio engine");
-        let audio = AudioEngine::new(eq.clone()).ok();
+        let audio = if screenshot_mode { None } else { AudioEngine::new(eq.clone()).ok() };
         log_startup(if audio.is_some() { "audio engine OK" } else { "audio engine unavailable (no device) - continuing" });
 
         let search_state =
@@ -563,7 +576,9 @@ impl Groove {
         })
         .detach();
 
-        let notice = if audio.is_none() {
+        let notice = if screenshot_mode {
+            None
+        } else if audio.is_none() {
             Some("未检测到音频输出设备，播放不可用".to_string())
         } else {
             Some("正在扫描音乐库…".to_string())
@@ -635,13 +650,50 @@ impl Groove {
         } else {
             log_startup("media keys ready");
         }
+        // Screenshot sequence (CI): walk the pages, capture each via
+        // offscreen render_to_image, then quit. Best-effort per page with
+        // an overall watchdog so CI never hangs.
+        if let Some(out_dir) = screenshot_dir.clone() {
+            cx.spawn_in(window, async move |this, cx| {
+                let started = std::time::Instant::now();
+                // Let the first frame render before touching state.
+                Timer::after(Duration::from_millis(900)).await;
+                for (stem, label) in screenshot::PAGES {
+                    if started.elapsed() > screenshot::total_timeout() {
+                        log_startup("screenshot: watchdog timeout, stopping");
+                        break;
+                    }
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.apply_screenshot_page(stem, window, cx);
+                    });
+                    // Let layout/paint settle (cover decode, animations).
+                    Timer::after(Duration::from_millis(800)).await;
+                    let path = out_dir.join(format!("{stem}.png"));
+                    let result = this.update_in(cx, |_this, window, _cx| {
+                        window.render_to_image().and_then(|img| {
+                            img.save(&path).map_err(anyhow::Error::from)
+                        })
+                    });
+                    match result {
+                        Ok(Ok(())) => log_startup(&format!("screenshot ok: {label} -> {path:?}")),
+                        Ok(Err(e)) => log_startup(&format!("screenshot FAILED: {label}: {e:#}")),
+                        Err(e) => log_startup(&format!("screenshot FAILED: {label}: entity gone: {e:?}")),
+                    }
+                }
+                log_startup("screenshot: sequence done, quitting");
+                let _ = this.update_in(cx, |_this, _window, cx| cx.quit());
+            }).detach();
+        }
+
         Self {
             library, audio,
             media_keys,
             song_list_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
             album_list_scroll: UniformListScrollHandle::new(),
-            current: None, playing: false, position: Duration::ZERO,
+            current: if screenshot_mode { Some(0) } else { None },
+            playing: screenshot_mode,
+            position: if screenshot_mode { Duration::from_secs(42) } else { Duration::ZERO },
             volume: if remember { config.playback.volume } else { 0.7 },
             nav: NavItem::Home, query: String::new(), now_playing: false,
             shuffle: remember && config.playback.shuffle,
@@ -653,8 +705,8 @@ impl Groove {
             control_scale: config.control_scale,
             config, eq_open: false, eq, eq_band_states, eq_preamp_state, eq_snapshot,
             selected_album: None,
-            dirs, queue_ids: Vec::new(), loaded: false, notice,
-            scanning: true, lyrics_scroll: ScrollHandle::new(),
+            dirs, queue_ids: if screenshot_mode { (0..12).collect() } else { Vec::new() }, loaded: false, notice,
+            scanning: !screenshot_mode, lyrics_scroll: ScrollHandle::new(),
             last_lyric_scrolled: None, last_save: None, save_pending: false,
             last_seek: None, poll_ticks: 0,
             plugins: plugin_discovery.plugins,
@@ -666,9 +718,37 @@ impl Groove {
             plugin_themes: Vec::new(),
             plugin_np_info: None,
             plugin_badge: None,
+            screenshot_dir,
             search_state, progress_state, volume_state,
             _subscriptions: subscriptions,
         }
+    }
+
+
+    /// Switch UI state to a named page for screenshot mode.
+    fn apply_screenshot_page(&mut self, stem: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.now_playing = false;
+        self.queue_open = false;
+        self.eq_open = false;
+        self.selected_album = None;
+        self.mini = false;
+        self.nav = NavItem::Home;
+        match stem {
+            "main" => window.resize(size(px(FULL_W), px(FULL_H))),
+            "now-playing" => { self.now_playing = true; self.np_layout = NowPlayingLayout::Centered; }
+            "lyrics" => { self.now_playing = true; self.np_layout = NowPlayingLayout::Lyrics; }
+            "album" => { self.selected_album = Some(0); }
+            "queue" => { self.queue_open = true; }
+            "equalizer" => { self.eq_open = true; }
+            "settings" => { self.nav = NavItem::Settings; }
+            "mini" => {
+                self.mini = true;
+                let (w, h) = self.mini_style.window_size();
+                window.resize(size(px(w), px(h)));
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Push the current EQ snapshot to the audio engine (no-op if audio failed
