@@ -2611,17 +2611,23 @@ impl Groove {
         }
         let big = 56. * s;
         let icon_sz = 22. * s;
+        // Slider's root is flex_1() (flex-basis 0) + w_full(), so a bare
+        // Slider::new(..).w(px(..)) in a shrink-wrap row collapses to just
+        // its thumb — the row must have a definite width (progress), or the
+        // slider must sit in a fixed-width shrink-0 box (volume).
         div().v_flex().items_center().gap_5().w_full()
-            .child(div().flex().items_center().gap_3()
-                .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child(model::format_duration(self.position)))
-                .child(Slider::new(&self.progress_state).w(px(400.)).h(px(6.)))
-                .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child(
+            .child(div().flex().items_center().gap_3().w_full().max_w(px(480.))
+                .child(div().flex_shrink_0().text_xs().text_color(GrooveTheme::text_secondary()).child(model::format_duration(self.position)))
+                .child(div().flex_1().min_w_0().flex()
+                    .child(Slider::new(&self.progress_state).w_full().h(px(6.))))
+                .child(div().flex_shrink_0().text_xs().text_color(GrooveTheme::text_secondary()).child(
                     self.current.and_then(|i| self.library.tracks.get(i)).map(|t| t.duration_text()).unwrap_or_else(|| "0:00".into()),
                 )))
             .when(self.config.now_playing.show_volume, |this| this.child(
                 div().flex().items_center().gap_2()
                     .child(div().text_xs().text_color(GrooveTheme::text_secondary()).child("音量"))
-                    .child(Slider::new(&self.volume_state).w(px(140.)).h(px(4.))),
+                    .child(div().w(px(140.)).flex_shrink_0().flex()
+                        .child(Slider::new(&self.volume_state).w_full().h(px(4.)))),
             ))
             .child(
                 div().flex().items_center().gap_8()
