@@ -4,10 +4,11 @@ use image::{DynamicImage, RgbaImage};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 // Only formats the rodio/symphonia build can actually decode. Opus was
@@ -24,12 +25,78 @@ pub struct Library {
     pub albums: Vec<Album>,
 }
 
+/// File size + modification timestamp, used to detect changes without
+/// re-reading audio tags on every launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub size: u64,
+    pub mtime_nanos: u128,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        let mtime_nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some(Self { size: meta.len(), mtime_nanos })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedEntry {
+    stamp: FileStamp,
+    /// Sibling `.lrc` fingerprint, so editing lyrics triggers a rescan.
+    lrc_stamp: Option<FileStamp>,
+    track: Track,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct IndexCache {
+    version: u32,
+    /// Key: canonical UTF-8 path. Value: fingerprint + last parsed metadata.
+    entries: BTreeMap<String, CachedEntry>,
+}
+
+const INDEX_VERSION: u32 = 1;
+
+/// Persistent index location — next to config.json, not in the temp cover
+/// cache (which is wiped on reboot) so incremental scans work across restarts.
+pub fn index_cache_path() -> PathBuf {
+    crate::config::config_dir().join("index-cache.json")
+}
+
+impl IndexCache {
+    fn load() -> Self {
+        let path = index_cache_path();
+        match fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Self>(&b).ok()) {
+            Some(cache) if cache.version == INDEX_VERSION => cache,
+            _ => Self::default(),
+        }
+    }
+
+    fn save(&self) {
+        let path = index_cache_path();
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() { return; }
+        }
+        if let Ok(text) = serde_json::to_string(self) {
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            if fs::write(&tmp, text).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
 impl Library {
     pub fn scan(dirs: &[PathBuf], cache_dir: &Path) -> Result<Self> {
         fs::create_dir_all(cache_dir)?;
         prune_cover_cache(cache_dir);
         let mut tracks = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut cache = IndexCache::load();
+        let mut fresh = BTreeMap::new();
+        let mut cache_hits = 0usize;
 
         for dir in dirs {
             if !dir.exists() {
@@ -51,11 +118,37 @@ impl Library {
                 if !seen.insert(canonical.clone()) {
                     continue;
                 }
-                if let Ok(track) = read_track(&canonical, cache_dir, tracks.len()) {
-                    tracks.push(track);
-                }
+                let Some(stamp) = FileStamp::of(&canonical) else { continue };
+                let lrc = canonical.with_extension("lrc");
+                let lrc_stamp = FileStamp::of(&lrc);
+                let key = canonical.to_string_lossy().to_string();
+
+                // Reuse cached metadata only when the audio file, its sibling
+                // lyrics and its generated cover files are all unchanged.
+                let cached = cache.entries.get(&key).filter(|e| {
+                    e.stamp == stamp && e.lrc_stamp == lrc_stamp && covers_exist(&e.track)
+                });
+                let track = match cached {
+                    Some(e) => { cache_hits += 1; e.track.clone() }
+                    None => match read_track(&canonical, cache_dir, 0) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    },
+                };
+                fresh.insert(key.clone(), CachedEntry { stamp, lrc_stamp, track: track.clone() });
+                tracks.push(track);
             }
         }
+
+        if !fresh.is_empty() || !cache.entries.is_empty() {
+            // Drop entries for deleted files so the index cannot grow forever.
+            cache = IndexCache { version: INDEX_VERSION, entries: fresh };
+            cache.save();
+        }
+        crate::log_startup(&format!(
+            "library scan: {} tracks, {} index hits, {} misses",
+            tracks.len(), cache_hits, tracks.len().saturating_sub(cache_hits)
+        ));
 
         tracks.sort_by(|a, b| {
             a.display_album()
@@ -427,6 +520,13 @@ fn decode_cover(data: &[u8]) -> Option<DynamicImage> {
     reader.decode().ok()
 }
 
+/// Both cached cover files for a track must still exist and be valid PNGs.
+/// The cover cache lives in the OS temp dir and can be cleared between runs.
+fn covers_exist(track: &Track) -> bool {
+    track.cover.as_deref().is_some_and(valid_cache_png)
+        && track.cover_blur.as_deref().is_some_and(valid_cache_png)
+}
+
 /// A cache entry is only reused if it looks like a complete PNG; a partial
 /// file left by a crash mid-save used to be reused forever (blank covers).
 fn valid_cache_png(path: &Path) -> bool {
@@ -564,5 +664,32 @@ mod tests {
         assert!(parse_lrc_time("ar:Someone").is_none());
         assert!(parse_lrc_time("00:-1.00").is_none());
         assert_eq!(parse_lrc_time("01:02.00"), Some(Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn file_stamp_detects_size_and_mtime_changes() {
+        let dir = std::env::temp_dir().join(format!("groove-index-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("a.mp3");
+        fs::write(&p, b"1234").unwrap();
+        let s1 = FileStamp::of(&p).unwrap();
+        assert_eq!(s1.size, 4);
+        fs::write(&p, b"123456").unwrap();
+        let s2 = FileStamp::of(&p).unwrap();
+        assert_ne!(s1, s2);
+        assert_eq!(FileStamp::of(&dir.join("missing.mp3")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_cache_roundtrip() {
+        let cache = IndexCache {
+            version: INDEX_VERSION,
+            entries: BTreeMap::new(),
+        };
+        let text = serde_json::to_string(&cache).unwrap();
+        let back: IndexCache = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.version, INDEX_VERSION);
+        assert!(back.entries.is_empty());
     }
 }

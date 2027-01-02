@@ -8,8 +8,12 @@
 //! on the UI thread (no double-triggering with the in-app controls: Play
 //! only resumes when paused, Pause only pauses when playing).
 //!
+//! Linux: MPRIS2 (`org.mpris.MediaPlayer2.groove-rs`) over D-Bus via zbus,
+//! exposing Play/Pause/Stop/Next/Previous/PlayPause and pushing track
+//! metadata + playback status to the desktop media controls.
+//!
 //! Other platforms: a no-op stub with the same API, so call sites stay
-//! platform-agnostic. (Linux MPRIS is a possible follow-up.)
+//! platform-agnostic.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -18,6 +22,7 @@ use std::sync::mpsc::{channel, Receiver};
 pub enum MediaCommand {
     Play,
     Pause,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Toggle,
     Next,
     Previous,
@@ -61,6 +66,8 @@ pub struct MediaKeys {
     last_pushed: Option<MediaState>,
     #[cfg(windows)]
     inner: Option<win::Smtc>,
+    #[cfg(target_os = "linux")]
+    inner: Option<linux::MprisHandle>,
 }
 
 impl MediaKeys {
@@ -88,7 +95,21 @@ impl MediaKeys {
                 ),
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = hwnd;
+            match linux::MprisHandle::new(tx) {
+                Ok(handle) => (
+                    Self { rx, last_pushed: None, inner: Some(handle) },
+                    None,
+                ),
+                Err(e) => (
+                    Self { rx, last_pushed: None, inner: None },
+                    Some(format!("MPRIS init failed: {e}")),
+                ),
+            }
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         {
             let _ = (hwnd, tx);
             (Self { rx, last_pushed: None }, None)
@@ -110,7 +131,11 @@ impl MediaKeys {
         if let Some(smtc) = &self.inner {
             smtc.update(&state);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let Some(mpris) = &self.inner {
+            mpris.update(&state);
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         let _ = state;
     }
 }
@@ -215,6 +240,254 @@ mod win {
     // Keep the Interface import used across windows-crate versions.
     #[allow(dead_code)]
     fn _assert_interface<T: Interface>() {}
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{command_for_button, MediaCommand, MediaState};
+    use std::collections::HashMap;
+    use std::sync::{mpsc::Sender, Arc, Mutex};
+    use zbus::{interface, Array, ObjectPath, OwnedVariant, Variant};
+
+    #[derive(Clone, Default)]
+    pub(super) struct MprisState {
+        generation: u64,
+        has_track: bool,
+        playing: bool,
+        title: String,
+        artist: String,
+        album: String,
+        cover: Option<std::path::PathBuf>,
+    }
+
+    impl MprisState {
+        /// Apply a new snapshot; returns true when something changed.
+        fn apply(&mut self, next: &MediaState) -> bool {
+            let changed = self.has_track != next.has_track
+                || self.playing != next.playing
+                || self.title != next.title
+                || self.artist != next.artist
+                || self.album != next.album
+                || self.cover != next.cover;
+            if !changed {
+                return false;
+            }
+            self.generation = self.generation.wrapping_add(1);
+            self.has_track = next.has_track;
+            self.playing = next.playing;
+            self.title = next.title.clone();
+            self.artist = next.artist.clone();
+            self.album = next.album.clone();
+            self.cover = next.cover.clone();
+            true
+        }
+    }
+
+    fn ov(v: Variant<'_>) -> OwnedVariant {
+        v.try_to_owned().unwrap_or_else(|_| OwnedVariant::from(0u8))
+    }
+
+    /// Build the MPRIS `Metadata` dictionary (`a{sv}`) from our state.
+    fn build_metadata(s: &MprisState) -> HashMap<String, OwnedVariant> {
+        let mut m = HashMap::new();
+        if !s.has_track {
+            return m;
+        }
+        let track_id = format!("/org/mpris/MediaPlayer2/Track/{}", s.generation.max(1));
+        if let Ok(path) = ObjectPath::try_from(track_id.as_str()) {
+            m.insert("mpris:trackid".into(), ov(Variant::ObjectPath(path.into())));
+        }
+        m.insert("xesam:title".into(), ov(Variant::from(s.title.as_str())));
+        m.insert("xesam:artist".into(), ov(Variant::Array(Array::from(vec![s.artist.as_str()]))));
+        m.insert("xesam:album".into(), ov(Variant::from(s.album.as_str())));
+        if let Some(cover) = &s.cover {
+            let uri = format!("file://{}", cover.to_string_lossy());
+            m.insert("mpris:artUrl".into(), ov(Variant::from(uri.as_str())));
+        }
+        m
+    }
+
+    fn playback_status(s: &MprisState) -> &'static str {
+        if !s.has_track { "Stopped" } else if s.playing { "Playing" } else { "Paused" }
+    }
+
+    pub struct MprisHandle {
+        state_tx: smol::channel::Sender<MediaState>,
+        _thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MprisHandle {
+        pub fn new(tx: Sender<MediaCommand>) -> Result<Self, String> {
+            let (state_tx, state_rx) = smol::channel::unbounded::<MediaState>();
+            let server_state = Arc::new(Mutex::new(MprisState::default()));
+            let thread = std::thread::Builder::new()
+                .name("groove-mpris".into())
+                .spawn(move || {
+                    // One D-Bus connection, owned by this thread and its
+                    // zruntime: it both serves the MPRIS interfaces and emits
+                    // PropertiesChanged on the very same connection.
+                    let result = zruntime::block_on(async move {
+                        let conn = zbus::connection::Builder::session()
+                            .name("org.mpris.MediaPlayer2.groove-rs")
+                            .serve_at("/org/mpris/MediaPlayer2", MprisRoot)
+                            .serve_at(
+                                "/org/mpris/MediaPlayer2",
+                                MprisPlayer::new(tx, server_state.clone()),
+                            )
+                            .build()
+                            .await?;
+                        while let Ok(next) = state_rx.recv().await {
+                            let snapshot = {
+                                let mut s = server_state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if !s.apply(&next) {
+                                    continue;
+                                }
+                                s.clone()
+                            };
+                            let mut changed: HashMap<&str, OwnedVariant> = HashMap::new();
+                            changed.insert("Metadata", ov(Variant::from(build_metadata(&snapshot))));
+                            changed.insert(
+                                "PlaybackStatus",
+                                ov(Variant::from(playback_status(&snapshot))),
+                            );
+                            let body = (
+                                "org.mpris.MediaPlayer2.Player",
+                                changed,
+                                Vec::<String>::new(),
+                            );
+                            conn.emit_signal(
+                                None::<&str>,
+                                "/org/mpris/MediaPlayer2",
+                                "org.freedesktop.DBus.Properties",
+                                "PropertiesChanged",
+                                &body,
+                            )
+                            .await?;
+                        }
+                        Ok::<(), zbus::Error>(())
+                    });
+                    if let Err(e) = result {
+                        crate::log_startup(&format!("MPRIS server stopped: {e}"));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+
+            Ok(Self { state_tx, _thread: Some(thread) })
+        }
+
+        pub fn update(&self, next: &MediaState) {
+            let _ = self.state_tx.try_send(next.clone());
+        }
+    }
+
+    struct MprisRoot;
+
+    #[interface(name = "org.mpris.MediaPlayer2")]
+    impl MprisRoot {
+        fn raise(&self) {}
+        fn quit(&self) {}
+        #[zbus(property)]
+        fn can_quit(&self) -> bool { false }
+        #[zbus(property)]
+        fn can_raise(&self) -> bool { false }
+        #[zbus(property)]
+        fn has_track_list(&self) -> bool { false }
+        #[zbus(property)]
+        fn identity(&self) -> &str { "Groove 音乐" }
+        #[zbus(property)]
+        fn desktop_entry(&self) -> &str { "groove-rs" }
+        #[zbus(property)]
+        fn supported_uri_schemes(&self) -> Vec<String> { vec!["file".into()] }
+        #[zbus(property)]
+        fn supported_mime_types(&self) -> Vec<String> {
+            vec!["audio/mpeg".into(), "audio/flac".into(), "audio/x-wav".into(), "audio/ogg".into()]
+        }
+    }
+
+    struct MprisPlayer {
+        tx: Sender<MediaCommand>,
+        state: Arc<Mutex<MprisState>>,
+    }
+
+    impl MprisPlayer {
+        fn new(tx: Sender<MediaCommand>, state: Arc<Mutex<MprisState>>) -> Self {
+            Self { tx, state }
+        }
+        fn send(&self, code: i32) {
+            if let Some(cmd) = command_for_button(code) {
+                let _ = self.tx.send(cmd);
+            }
+        }
+        fn snapshot(&self) -> MprisState {
+            self.state.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+    }
+
+    #[interface(name = "org.mpris.MediaPlayer2.Player")]
+    impl MprisPlayer {
+        fn play(&self) { self.send(0); }
+        fn pause(&self) { self.send(1); }
+        fn stop(&self) { self.send(2); }
+        fn next(&self) { self.send(6); }
+        fn previous(&self) { self.send(7); }
+        fn play_pause(&self) { let _ = self.tx.send(MediaCommand::Toggle); }
+
+        #[zbus(property)]
+        fn playback_status(&self) -> &'static str { playback_status(&self.snapshot()) }
+        #[zbus(property)]
+        fn metadata(&self) -> HashMap<String, OwnedVariant> { build_metadata(&self.snapshot()) }
+        #[zbus(property)]
+        fn rate(&self) -> f64 { 1.0 }
+        #[zbus(property)]
+        fn minimum_rate(&self) -> f64 { 1.0 }
+        #[zbus(property)]
+        fn maximum_rate(&self) -> f64 { 1.0 }
+        #[zbus(property)]
+        fn shuffle(&self) -> bool { false }
+        #[zbus(property)]
+        fn loop_status(&self) -> &'static str { "Playlist" }
+        #[zbus(property)]
+        fn can_go_next(&self) -> bool { true }
+        #[zbus(property)]
+        fn can_go_previous(&self) -> bool { true }
+        #[zbus(property)]
+        fn can_play(&self) -> bool { true }
+        #[zbus(property)]
+        fn can_pause(&self) -> bool { true }
+        #[zbus(property)]
+        fn can_seek(&self) -> bool { true }
+        #[zbus(property)]
+        fn can_control(&self) -> bool { true }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mpris_metadata_reflects_state() {
+            let mut s = MprisState::default();
+            assert!(build_metadata(&s).is_empty());
+            assert_eq!(playback_status(&s), "Stopped");
+            s.has_track = true;
+            s.playing = true;
+            s.title = "夜曲".into();
+            s.artist = "歌手".into();
+            s.album = "专辑".into();
+            let m = build_metadata(&s);
+            assert_eq!(playback_status(&s), "Playing");
+            assert_eq!(
+                m.get("xesam:title")
+                    .and_then(|v| v.downcast_ref::<String>().ok())
+                    .as_deref(),
+                Some("夜曲")
+            );
+            assert!(m.contains_key("mpris:trackid"));
+            assert!(m.contains_key("xesam:artist"));
+        }
+    }
 }
 
 #[cfg(test)]

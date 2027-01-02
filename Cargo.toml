@@ -1,6 +1,6 @@
 [package]
 name = "groove-rs"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 description = "A Groove Music-inspired desktop music player built with GPUI Kit"
 
@@ -30,6 +30,11 @@ encoding_rs = "0.8"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Media", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 raw-window-handle = "0.6"
+
+# MPRIS2 on Linux (system media keys / desktop media controls).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "6"
+zruntime = "0.2"
 
 [patch.crates-io]
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }

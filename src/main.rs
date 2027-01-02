@@ -153,7 +153,7 @@ fn crash_log_path() -> PathBuf {
 
 /// Append a startup milestone to a log file so a crash can be localised to the
 /// exact phase (window creation, renderer init, first frame, ...).
-fn log_startup(msg: &str) {
+pub(crate) fn log_startup(msg: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("groove-rs-startup.log");
     // Keep the log bounded: start fresh once it passes ~1 MB.
@@ -232,6 +232,12 @@ fn native_error_dialog(title: &str, text: &str) {
 #[cfg(not(windows))]
 fn native_error_dialog(_title: &str, _text: &str) {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaylistEditor {
+    Create,
+    Rename(usize),
+}
+
 struct Groove {
     library: Library,
     audio: Option<AudioEngine>,
@@ -305,10 +311,21 @@ struct Groove {
     plugin_badge: Option<(String, String)>,
     /// System media keys (Windows SMTC); no-op elsewhere.
     media_keys: media_keys::MediaKeys,
-    /// Virtualized-list scroll handles (song table / queue / album page).
+    /// Virtualized-list scroll handles (song table / queue / album / playlists).
     song_list_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
     album_list_scroll: UniformListScrollHandle,
+    album_grid_scroll: UniformListScrollHandle,
+    playlist_scroll: UniformListScrollHandle,
+    /// Custom playlist state.
+    selected_playlist: Option<usize>,
+    playlist_editor: Option<PlaylistEditor>,
+    playlist_picker_open: bool,
+    playlist_name_state: Entity<InputState>,
+    playlist_picker_state: Entity<InputState>,
+    /// Canonical path -> library track id, rebuilt on every library scan so
+    /// playlists (stored by path) survive rescans and reordering.
+    path_to_id: std::collections::HashMap<String, usize>,
     /// Screenshot mode output dir (CI); None in normal runs.
     screenshot_dir: Option<PathBuf>,
     search_state: Entity<InputState>,
@@ -386,6 +403,10 @@ impl Groove {
 
         let search_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索音乐、歌手或专辑"));
+        let playlist_name_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入播放列表名称").submit_on_enter(true));
+        let playlist_picker_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索要添加的音乐"));
         let progress_state = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.1));
         let volume_state = cx.new(|_| {
             SliderState::new().min(0.0).max(1.0).step(0.01)
@@ -420,6 +441,21 @@ impl Groove {
                     this.query = search_state.read(cx).value().to_string();
                     cx.notify();
                 }
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&playlist_name_state, window, {
+            let state = playlist_name_state.clone();
+            move |this, _, ev: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let value = state.read(cx).value().to_string();
+                    this.commit_playlist_name(&value);
+                    cx.notify();
+                }
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&playlist_picker_state, window, {
+            move |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) { cx.notify(); }
             }
         }));
         subscriptions.push(cx.subscribe_in(&progress_state, window, {
@@ -685,12 +721,26 @@ impl Groove {
             }).detach();
         }
 
+        let path_to_id = library
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.path.to_string_lossy().to_string(), i))
+            .collect();
         Self {
             library, audio,
             media_keys,
             song_list_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
             album_list_scroll: UniformListScrollHandle::new(),
+            album_grid_scroll: UniformListScrollHandle::new(),
+            playlist_scroll: UniformListScrollHandle::new(),
+            playlist_name_state,
+            playlist_picker_state,
+            playlist_editor: None,
+            playlist_picker_open: false,
+            selected_playlist: None,
+            path_to_id,
             current: if screenshot_mode { Some(0) } else { None },
             playing: screenshot_mode,
             position: if screenshot_mode { Duration::from_secs(42) } else { Duration::ZERO },
@@ -952,9 +1002,18 @@ impl Groove {
                     library.tracks.len(),
                     library.albums.len()
                 ));
+                self.path_to_id = library
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.path.to_string_lossy().to_string(), i))
+                    .collect();
                 self.library = library;
                 self.queue_ids = (0..self.library.tracks.len()).collect();
                 self.selected_album = None;
+                if self.selected_playlist.is_some_and(|i| i >= self.config.playlists.len()) {
+                    self.selected_playlist = None;
+                }
                 if let Some(path) = restore_path {
                     self.current = self
                         .library
@@ -1004,6 +1063,33 @@ impl Groove {
     }
 
     fn visible_tracks(&self) -> Vec<usize> { self.library.search(&self.query) }
+
+    /// Resolve a persisted playlist's file paths to current library ids.
+    /// Missing files are simply skipped (rescan/adopt queue handles that).
+    fn playlist_ids(&self, idx: usize) -> Vec<usize> {
+        self.config
+            .playlists
+            .get(idx)
+            .map(|p| p.track_paths.iter().filter_map(|s| self.path_to_id.get(s).copied()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Commit the create/rename input shown in the playlists view.
+    fn commit_playlist_name(&mut self, value: &str) {
+        let Some(editor) = self.playlist_editor else { return };
+        let ok = match editor {
+            PlaylistEditor::Create => self.config.create_playlist(value)
+                .map(|idx| { self.selected_playlist = Some(idx); true })
+                .unwrap_or(false),
+            PlaylistEditor::Rename(i) => self.config.rename_playlist(i, value),
+        };
+        if ok {
+            self.playlist_editor = None;
+            self.save_config();
+        } else {
+            self.notice = Some("播放列表名称不能为空或与已有列表重复".into());
+        }
+    }
 
     /// Play a track, keeping the current queue context. Returns success.
     fn play_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
@@ -1572,7 +1658,7 @@ impl Render for Groove {
                     .relative()
                     .h_flex()
                     .child(self.sidebar(cx))
-                    .child(self.content(cx))
+                    .child(self.content(window, cx))
                     .when(self.queue_open, |this| this.child(self.queue_panel(cx)))
                     .when(self.eq_open, |this| this.child(self.equalizer_panel(cx))),
             )
@@ -1748,10 +1834,10 @@ impl Groove {
             })
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.now_playing { return self.now_playing_view(cx).into_any_element(); }
         if self.nav == NavItem::Settings { return self.settings_view(cx).into_any_element(); }
-        if let Some(id) = self.selected_album { return self.album_view(id, cx).into_any_element(); }
+        if let Some(id) = self.selected_album { return self.album_view(id, window, cx).into_any_element(); }
         match self.nav {
             NavItem::Radio => return self.placeholder_view(
                 "电台", "Groove 的在线电台不在本地复刻范围内。这里保留导航位置，本地音乐请到「我的音乐」。", cx,
@@ -1759,12 +1845,252 @@ impl Groove {
             NavItem::Browse => return self.placeholder_view(
                 "浏览", "在线商店浏览不在本地复刻范围内。你的本地专辑与歌曲都在「我的音乐」。", cx,
             ).into_any_element(),
-            NavItem::Playlists => return self.placeholder_view(
-                "播放列表", "自定义播放列表尚未实现。当前可用搜索过滤后播放，队列按所点列表顺序播放。", cx,
-            ).into_any_element(),
+            NavItem::Playlists => return self.playlists_view(cx),
             _ => {}
         }
-        self.library_view(cx).into_any_element()
+        self.library_view(window, cx).into_any_element()
+    }
+
+    /// User-defined playlists view: create/rename/delete playlists on the left,
+    /// virtualized track list on the right, plus a searchable song picker for
+    /// adding library tracks. Stored by path in config.json.
+    fn playlists_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = div().flex_1().min_w_0().h_full().flex().px_8().pb_4().gap_6();
+
+        // --- Left column: playlist list + editor ---
+        let mut left = div().w(px(240.)).flex_shrink_0().v_flex().gap_2().pt_6();
+        left = left.child(
+            div().flex().items_center().justify_between()
+                .child(div().text_lg().font_semibold().child("播放列表"))
+                .child(compact_chip("playlist-new", "+ 新建", false, cx.listener(|this, _, window, cx| {
+                    let _ = this.playlist_name_state.update(cx, |s, cx| {
+                        s.set_value("", window, cx);
+                    });
+                    this.playlist_editor = Some(PlaylistEditor::Create);
+                    cx.notify();
+                }))),
+        );
+        if let Some(editor) = self.playlist_editor {
+            let label = match editor {
+                PlaylistEditor::Create => "新列表名称",
+                PlaylistEditor::Rename(_) => "重命名",
+            };
+            left = left.child(
+                div().p_2().rounded(px(6.)).bg(GrooveTheme::surface())
+                    .v_flex().gap_2()
+                    .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(label))
+                    .child(
+                        div().h(px(34.)).px_2().rounded(px(4.)).bg(GrooveTheme::bg_deep())
+                            .flex().items_center()
+                            .child(Input::new(&self.playlist_name_state).w_full()),
+                    )
+                    .child(
+                        div().flex().gap_2()
+                            .child(compact_chip("playlist-editor-ok", "确定", true, cx.listener(|this, _, _, cx| {
+                                let value = this.playlist_name_state.read(cx).value().to_string();
+                                this.commit_playlist_name(&value);
+                                cx.notify();
+                            })))
+                            .child(compact_chip("playlist-editor-cancel", "取消", false, cx.listener(|this, _, _, cx| {
+                                this.playlist_editor = None;
+                                cx.notify();
+                            }))),
+                    ),
+            );
+        }
+        left = left.child(
+            div().flex_1().min_h(px(0.)).overflow_scrollbar().v_flex().gap_1()
+                .children((0..self.config.playlists.len()).map(|i| {
+                    let p = &self.config.playlists[i];
+                    let active = self.selected_playlist == Some(i);
+                    div().id(format!("playlist-sel-{i}")).w_full().h(px(42.))
+                        .flex().items_center().gap_2().px_3().rounded(px(4.))
+                        .bg(if active { GrooveTheme::accent().alpha(0.16) } else { GrooveTheme::panel().alpha(0.0) })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_playlist = Some(i);
+                            this.playlist_picker_open = false;
+                            cx.notify();
+                        }))
+                        .child(ico(IconName::ListMusic, 15., if active { GrooveTheme::accent() } else { GrooveTheme::text_secondary() }))
+                        .child(div().flex_1().min_w_0().text_sm().child(p.name.clone()))
+                        .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(format!("{}", p.track_paths.len())))
+                        .child(
+                            div().id(format!("playlist-rename-{i}")).px_1()
+                                .text_xs().text_color(GrooveTheme::text_dim())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let _ = this.playlist_name_state.update(cx, |s, cx| {
+                                        s.set_value(this.config.playlists.get(i).map(|p| p.name.clone()).unwrap_or_default(), window, cx);
+                                    });
+                                    this.playlist_editor = Some(PlaylistEditor::Rename(i));
+                                    cx.notify();
+                                }))
+                                .child("✎"),
+                        )
+                        .child(
+                            div().id(format!("playlist-delete-{i}")).px_1()
+                                .text_xs().text_color(GrooveTheme::text_dim())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.config.playlists.len() {
+                                        this.config.playlists.remove(i);
+                                        this.save_config();
+                                    }
+                                    this.selected_playlist = match this.selected_playlist {
+                                        Some(sel) if sel == i => None,
+                                        Some(sel) if sel > i => Some(sel - 1),
+                                        other => other,
+                                    };
+                                    if this.playlist_editor == Some(PlaylistEditor::Rename(i)) {
+                                        this.playlist_editor = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                })),
+        );
+        root = root.child(left);
+
+        // --- Right column: selected playlist contents ---
+        let Some(idx) = self.selected_playlist.filter(|i| *i < self.config.playlists.len()) else {
+            return root.child(
+                div().flex_1().v_flex().items_center().justify_center().gap_3()
+                    .child(div().text_xl().font_bold().child("选择一个播放列表"))
+                    .child(div().text_sm().text_color(GrooveTheme::text_secondary())
+                        .child("在左侧新建或选择播放列表，然后添加歌曲即可按列表顺序播放。")),
+            ).into_any_element();
+        };
+        let name = self.config.playlists[idx].name.clone();
+        let ids = std::rc::Rc::new(self.playlist_ids(idx));
+        let entity = cx.entity();
+
+        let mut right = div().flex_1().min_w_0().h_full().v_flex().pt_6();
+        right = right.child(
+            div().h(px(92.)).flex_shrink_0().flex().items_end().justify_between().gap_4()
+                .child(div().v_flex().gap_1().min_w_0()
+                    .child(div().text_xs().text_color(GrooveTheme::accent_hover()).child("播放列表"))
+                    .child(div().text_2xl().font_bold().child(name))
+                    .child(div().text_xs().text_color(GrooveTheme::text_dim())
+                        .child(format!("{} 首歌曲", ids.len()))))
+                .child(div().flex().items_center().gap_2().pb_1()
+                    .child(choice_chip("playlist-play-all", "播放全部", true, {
+                        let ids = (*ids).clone();
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(first) = ids.first().copied() {
+                                this.play_at_in(first, ids.clone(), cx);
+                            }
+                        })
+                    }))
+                    .child(choice_chip("playlist-toggle-picker", "添加歌曲", false, cx.listener(|this, _, _, cx| {
+                        this.playlist_picker_open = !this.playlist_picker_open;
+                        cx.notify();
+                    })))),
+        );
+
+        if self.playlist_picker_open {
+            let picker_query = self.playlist_picker_state.read(cx).value().to_string().to_lowercase();
+            let candidates: Vec<usize> = self.library.tracks.iter().enumerate()
+                .filter(|(_, t)| picker_query.is_empty() || t.search_text.contains(&picker_query))
+                .map(|(i, _)| i)
+                .collect();
+            let candidates_rc = std::rc::Rc::new(candidates);
+            let e = entity.clone();
+            right = right.child(
+                div().h(px(240.)).flex_shrink_0().rounded(px(6.)).bg(GrooveTheme::surface())
+                    .v_flex().p_3().gap_2()
+                    .child(
+                        div().h(px(32.)).px_2().rounded(px(4.)).bg(GrooveTheme::bg_deep())
+                            .flex().items_center()
+                            .child(Input::new(&self.playlist_picker_state).w_full()),
+                    )
+                    .child(
+                        uniform_list("playlist-picker", candidates_rc.len(), {
+                            let candidates_rc = candidates_rc.clone();
+                            let e = e.clone();
+                            move |range, _, app| {
+                                let this = e.read(app);
+                                range.filter_map(|row| candidates_rc.get(row).copied().map(|tid| {
+                                    let t = &this.library.tracks[tid];
+                                    let path = t.path.to_string_lossy().to_string();
+                                    let in_list = this.config.playlists.get(idx)
+                                        .is_some_and(|p| p.track_paths.contains(&path));
+                                    div().id(format!("picker-{tid}")).h(px(34.))
+                                        .flex().items_center().gap_3().px_2()
+                                        .child(div().flex_1().min_w_0().text_sm()
+                                            .child(format!("{} — {}", t.display_title(), t.display_artist())))
+                                        .child(div().id(format!("picker-add-{tid}"))
+                                            .text_xs().text_color(GrooveTheme::accent())
+                                            .cursor_pointer()
+                                            .on_click({
+                                                let e = e.clone();
+                                                move |_, _, app| {
+                                                    e.update(app, |this, cx| {
+                                                        this.config.playlist_add(idx, &[path.clone()]);
+                                                        this.save_config();
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .child(if in_list { "已添加" } else { "+ 添加" }))
+                                })).collect()
+                            }
+                        }).flex_1().min_h(px(0.))
+                    ),
+            );
+        }
+
+        let count = ids.len();
+        right = right.child(
+            uniform_list("playlist-tracks", count, {
+                let ids = ids.clone();
+                let entity = entity.clone();
+                move |range, _, app| {
+                    let this = entity.read(app);
+                    range.filter_map(|row| ids.get(row).copied().map(|tid| {
+                        let t = &this.library.tracks[tid];
+                        let active = this.current == Some(tid);
+                        let path = t.path.to_string_lossy().to_string();
+                        let ids_vec = (*ids).clone();
+                        let e = entity.clone();
+                        div().id(format!("pl-row-{row}")).h(px(44.))
+                            .flex().items_center().gap_4().px_3().rounded(px(3.))
+                            .bg(if active { GrooveTheme::surface_hover() } else { GrooveTheme::panel().alpha(0.0) })
+                            .child(
+                                div().id(format!("pl-play-{row}")).flex_1().min_w_0()
+                                    .flex().items_center().gap_4().cursor_pointer()
+                                    .on_click(move |_, _, app| {
+                                        let ids_vec = ids_vec.clone();
+                                        e.update(app, |this, cx| this.play_at_in(tid, ids_vec, cx));
+                                    })
+                                    .child(div().w(px(28.)).text_xs().text_color(
+                                        if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
+                                        .child(if active && this.playing { "▶".into() } else { format!("{}", row + 1) }))
+                                    .child(div().flex_1().min_w_0().text_sm().child(t.display_title().to_string()))
+                                    .child(div().w(px(200.)).text_xs().text_color(GrooveTheme::text_secondary())
+                                        .child(t.display_artist().to_string()))
+                                    .child(div().w(px(56.)).text_xs().text_right().text_color(GrooveTheme::text_dim())
+                                        .child(t.duration_text())),
+                            )
+                            .child(
+                                div().id(format!("pl-remove-{row}")).px_2()
+                                    .text_xs().text_color(GrooveTheme::text_dim()).cursor_pointer()
+                                    .on_click({
+                                        let e = entity.clone();
+                                        move |_, _, app| {
+                                            e.update(app, |this, cx| {
+                                                this.config.playlist_remove(idx, &path);
+                                                this.save_config();
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .child("×"),
+                            )
+                    })).collect()
+                }
+            }).flex_1().min_h(px(0.)).track_scroll(&self.playlist_scroll),
+        );
+        root.child(right).into_any_element()
     }
 
     fn placeholder_view(&self, title: &str, desc: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1779,9 +2105,9 @@ impl Groove {
 
     /// Album detail page — cover-tinted header, metadata, action buttons and a
     /// compact multi-column track table, mirroring Groove's album view (#5/#2).
-    fn album_view(&self, album_id: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn album_view(&self, album_id: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let album = self.library.albums.iter().find(|a| a.id == album_id);
-        let Some(album) = album else { return self.library_view(cx).into_any_element(); };
+        let Some(album) = album else { return self.library_view(window, cx).into_any_element(); };
         let cfg = &self.config.library;
         let ids: Vec<usize> = album.track_ids.clone();
         let year_text = album.year.map(|y| y.to_string()).unwrap_or_default();
@@ -1891,7 +2217,7 @@ impl Groove {
         let cfg = &self.config.library;
         let t = &self.library.tracks[tid];
         let active = self.current == Some(tid);
-        let entity = entity.clone();
+        let click_entity = entity.clone();
         let ids = ids.clone();
         div().id(format!("song-{}", tid)).h(px(cfg.song_row_height)).flex().items_center()
             .gap_4().px_3().rounded(px(4.))
@@ -1899,7 +2225,7 @@ impl Groove {
             .cursor_pointer()
             .on_click(move |_, _, app| {
                 let ids = (*ids).clone();
-                entity.update(app, |this, cx| this.play_at_in(tid, ids, cx));
+                click_entity.update(app, |this, cx| this.play_at_in(tid, ids, cx));
             })
             .child(div().w(px(24.)).text_xs()
                 .text_color(if active { GrooveTheme::accent() } else { GrooveTheme::text_dim() })
@@ -1921,6 +2247,35 @@ impl Groove {
             .when(cfg.show_album_column, |this| this.child(div().flex_1().text_xs().text_color(GrooveTheme::text_dim()).child(t.display_album().to_string())))
             .when(cfg.show_year_column, |this| this.child(div().w(px(50.)).text_xs().text_color(GrooveTheme::text_dim()).child(t.year.map(|y| y.to_string()).unwrap_or_default())))
             .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
+            .child(
+                div().id(format!("song-add-playlist-{}", tid)).pl_2()
+                    .text_xs().text_color(GrooveTheme::text_dim()).cursor_pointer()
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, app| {
+                            entity.update(app, |this, cx| {
+                                match this.selected_playlist {
+                                    Some(i) if i < this.config.playlists.len() => {
+                                        let path = this.library.tracks[tid].path.to_string_lossy().to_string();
+                                        let added = this.config.playlist_add(i, &[path]);
+                                        this.save_config();
+                                        this.notice = Some(if added > 0 {
+                                            format!("已加入播放列表「{}」", this.config.playlists[i].name)
+                                        } else {
+                                            "这首歌已在播放列表中".into()
+                                        });
+                                    }
+                                    _ => {
+                                        this.nav = NavItem::Playlists;
+                                        this.notice = Some("请先在「播放列表」新建或选择一个列表".into());
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child("+"),
+            )
     }
 
     /// One queue-drawer row (virtualized).
@@ -1989,16 +2344,30 @@ impl Groove {
             .child(div().w(px(56.)).text_xs().text_right().text_color(GrooveTheme::text_dim()).child(t.duration_text()))
     }
 
-    fn library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn library_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ids = self.visible_tracks();
         let cfg = self.config.library.clone();
-        let albums: Vec<_> = if self.query.is_empty() {
+        let query = self.query.trim().to_lowercase();
+        let albums: Vec<_> = if query.is_empty() {
             self.library.albums.iter().collect()
         } else {
             self.library.albums.iter().filter(|a| {
-                format!("{} {}", a.title, a.artist).to_lowercase().contains(&self.query.trim().to_lowercase())
+                format!("{} {}", a.title, a.artist).to_lowercase().contains(&query)
             }).collect()
         };
+        // Virtualized album grid: derive column count from the actual window
+        // and sidebar width, then render only visible rows via uniform_list.
+        let sidebar_w = if self.sidebar_collapsed {
+            self.config.sidebar.width_collapsed
+        } else {
+            self.config.sidebar.width_expanded
+        };
+        let avail = (window.viewport_size().width - px(sidebar_w) - px(64.)).max(px(240.));
+        let gap = 20.;
+        let tile = cfg.album_tile_size;
+        let cols = (((avail.as_f32() + gap) / (tile + gap)).floor() as usize).clamp(1, 12);
+        let row_h = tile + 66.;
+        let grid_rows = (albums.len() + cols - 1) / cols;
 
         // The song table is virtualized with its own scroll region, so
         // the page itself no longer scrolls: hero + album grid live in a
@@ -2058,25 +2427,49 @@ impl Groove {
             );
         }
 
-        // Album grid.
-        if cfg.show_album_grid {
+        // Album grid (virtualized row-by-row: only visible tiles are built).
+        if cfg.show_album_grid && !albums.is_empty() {
+            let albums_rc = std::rc::Rc::new(albums.into_iter().cloned().collect::<Vec<_>>());
+            let entity = cx.entity();
             top = top.child(section_title("专辑")).child(
-                div().flex().flex_wrap().gap_5().py_4()
-                    .children(albums.iter().map(|album| {
-                        let cover = album.cover.clone();
-                        let album_id = album.id;
-                        let tile = cfg.album_tile_size;
-                        div().id(format!("album-{}", album_id)).w(px(tile)).v_flex().gap_2()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_album = Some(album_id); cx.notify();
-                            }))
-                            .child(div().w(px(tile)).h(px(tile)).rounded(px(4.)).overflow_hidden()
-                                .bg(GrooveTheme::surface())
-                                .when_some(cover, |this, p| this.child(img(p.as_path()).size_full().object_fit(ObjectFit::Cover))))
-                            .child(div().text_sm().font_medium().child(album.title.clone()))
-                            .child(div().text_xs().text_color(GrooveTheme::text_dim()).child(album.artist.clone()))
-                    })),
+                uniform_list("album-grid", grid_rows, {
+                    let albums_rc = albums_rc.clone();
+                    let entity = entity.clone();
+                    move |range, _, app| {
+                        range.filter_map(|row| {
+                            let start = row * cols;
+                            if start >= albums_rc.len() { return None; }
+                            let visible = albums_rc.iter().skip(start).take(cols);
+                            Some(
+                                div().id(format!("album-row-{row}")).h(px(row_h))
+                                    .flex().gap_5().pb_4()
+                                    .children(visible.map(|album| {
+                                        let cover = album.cover.clone();
+                                        let album_id = album.id;
+                                        let e = entity.clone();
+                                        div().id(format!("album-{}", album_id))
+                                            .w(px(tile)).v_flex().gap_2()
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, app| {
+                                                e.update(app, |this, cx| {
+                                                    this.selected_album = Some(album_id);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(div().w(px(tile)).h(px(tile)).rounded(px(4.))
+                                                .overflow_hidden().bg(GrooveTheme::surface())
+                                                .when_some(cover, |this, p| this.child(
+                                                    img(p.as_path()).size_full().object_fit(ObjectFit::Cover))))
+                                            .child(div().text_sm().font_medium().child(album.title.clone()))
+                                            .child(div().text_xs().text_color(GrooveTheme::text_dim())
+                                                .child(album.artist.clone()))
+                                    })),
+                            )
+                        }).collect()
+                    }
+                })
+                .h(px((grid_rows as f32 * row_h).min(372.)))
+                .track_scroll(&self.album_grid_scroll),
             );
         }
 

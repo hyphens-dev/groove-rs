@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "groove-rs"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -3355,6 +3355,8 @@ dependencies = [
  "tracing",
  "walkdir",
  "windows 0.61.3",
+ "zbus 6.6.0",
+ "zruntime",
 ]
 
 [[package]]
@@ -7607,7 +7609,9 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -9294,6 +9298,8 @@ dependencies = [
  "serde",
  "serde_repr",
  "socket2",
+ "tokio",
+ "tracing",
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
@@ -9585,6 +9591,7 @@ dependencies = [
  "futures-io",
  "rustix",
  "socket2",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

@@ -260,6 +260,15 @@ impl Default for PlaybackConfig {
     }
 }
 
+/// A user-defined playlist. Tracks are stored by file path rather than by
+/// library index so playlists survive rescans, reordering and added folders.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaylistConfig {
+    pub name: String,
+    pub track_paths: Vec<String>,
+}
+
 /// Top-level persistent configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -279,6 +288,8 @@ pub struct Config {
     /// Remember the last mini-player style ("cover", "minimal", "square", "floating").
     pub mini_style: String,
     pub playback: PlaybackConfig,
+    /// User-created playlists, persisted with the rest of the config.
+    pub playlists: Vec<PlaylistConfig>,
 }
 
 impl Default for Config {
@@ -296,6 +307,7 @@ impl Default for Config {
             show_queue: true,
             mini_style: "cover".into(),
             playback: PlaybackConfig::default(),
+            playlists: Vec::new(),
         }
     }
 }
@@ -348,9 +360,64 @@ impl Config {
         self.playback.library_dirs.truncate(64);
         self.plugins.enabled.truncate(256);
         self.plugins.search_paths.truncate(64);
+        self.playlists.truncate(100);
+        let mut names = std::collections::HashSet::new();
+        self.playlists.retain(|p| {
+            let name: String = p.name.trim().chars().take(80).collect();
+            if name.is_empty() || !names.insert(name.clone()) { return false; }
+            true
+        });
+        for p in self.playlists.iter_mut() {
+            p.name = p.name.trim().chars().take(80).collect();
+            let mut seen = std::collections::HashSet::new();
+            p.track_paths.retain(|s| !s.trim().is_empty() && seen.insert(s.clone()));
+        }
         if !matches!(self.playback.repeat.as_str(), "off" | "all" | "one") {
             self.playback.repeat = "all".into();
         }
+    }
+
+    /// Create a playlist; returns its index, or None for an empty/duplicate name.
+    pub fn create_playlist(&mut self, name: &str) -> Option<usize> {
+        let name: String = name.trim().chars().take(80).collect();
+        if name.is_empty() || self.playlists.len() >= 100 { return None; }
+        if self.playlists.iter().any(|p| p.name == name) { return None; }
+        self.playlists.push(PlaylistConfig { name, track_paths: Vec::new() });
+        Some(self.playlists.len() - 1)
+    }
+
+    /// Rename a playlist; returns false for an empty/duplicate name or bad index.
+    pub fn rename_playlist(&mut self, index: usize, name: &str) -> bool {
+        let name: String = name.trim().chars().take(80).collect();
+        if name.is_empty() || index >= self.playlists.len() { return false; }
+        if self.playlists.iter().enumerate().any(|(i, p)| i != index && p.name == name) {
+            return false;
+        }
+        self.playlists[index].name = name;
+        true
+    }
+
+    /// Add paths to a playlist; returns the number of newly added tracks.
+    pub fn playlist_add(&mut self, index: usize, paths: &[String]) -> usize {
+        let Some(p) = self.playlists.get_mut(index) else { return 0 };
+        let mut added = 0;
+        for path in paths {
+            if path.is_empty() || p.track_paths.len() >= 20_000 { break; }
+            if !p.track_paths.contains(path) {
+                p.track_paths.push(path.clone());
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Remove one track by path; returns true if it was present.
+    pub fn playlist_remove(&mut self, index: usize, path: &str) -> bool {
+        let Some(p) = self.playlists.get_mut(index) else { return false };
+        if let Some(pos) = p.track_paths.iter().position(|s| s == path) {
+            p.track_paths.remove(pos);
+            true
+        } else { false }
     }
 
     /// Persist to disk atomically (write temp file, then rename) so a crash
@@ -406,5 +473,26 @@ mod tests {
         assert_eq!(cfg.library.album_tile_size, 340.0);
         assert_eq!(cfg.equalizer.bands, [12.0; 5]);
         assert_eq!(cfg.playback.volume, 0.0);
+    }
+
+    #[test]
+    fn playlist_crud_and_sanitize() {
+        let mut cfg = Config::default();
+        let i = cfg.create_playlist("  深夜  ").unwrap();
+        assert_eq!(cfg.playlists[i].name, "深夜");
+        assert_eq!(cfg.create_playlist("深夜"), None);
+        assert_eq!(cfg.create_playlist("   "), None);
+        assert_eq!(cfg.playlist_add(i, &["a.mp3".into(), "b.mp3".into(), "a.mp3".into()]), 2);
+        assert!(!cfg.playlist_remove(i, "missing.mp3"));
+        assert!(cfg.playlist_remove(i, "a.mp3"));
+        assert_eq!(cfg.playlists[i].track_paths, vec!["b.mp3"]);
+        assert!(cfg.rename_playlist(i, "清晨"));
+        assert!(!cfg.rename_playlist(i, "   "));
+        assert!(!cfg.rename_playlist(99, "x"));
+        cfg.playlists.push(PlaylistConfig { name: "清晨".into(), track_paths: vec!["x".into()] });
+        cfg.playlists.push(PlaylistConfig { name: "  ".into(), track_paths: vec![] });
+        cfg.sanitize();
+        assert_eq!(cfg.playlists.len(), 1);
+        assert_eq!(cfg.playlists[0].name, "清晨");
     }
 }
